@@ -1,0 +1,65 @@
+[build-system]
+requires = ["setuptools>=75", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qa-review-agent"
+version = "0.1.0"
+description = "QA Review Agent — AI-агентная система комплексного QA-review фичи перед релизом"
+readme = "README.md"
+requires-python = ">=3.14"
+license = { text = "MIT" }
+dependencies = [
+    "deepagents>=0.7.5",
+    "langchain-openai>=1.4.3",
+    "langgraph-checkpoint-postgres>=3.1.2",
+    "pydantic>=2.10",
+    "pydantic-settings>=2.7",
+    "psycopg[binary]>=3.3.4",
+    "sqlalchemy>=2.0.36",
+    "pgvector>=0.5.0",
+    "typer>=0.15",
+    "python-dotenv>=1.0",
+    "arize-phoenix>=20.0.0",
+    "openinference-instrumentation-langchain>=0.1.70",
+    "openinference-instrumentation-openai>=0.1.20",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.25",
+    "ruff>=0.9",
+    "mypy>=1.14",
+]
+
+[project.scripts]
+qa_agent = "qa_agent.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+qa_agent = ["skills/*/SKILL.md", "AGENTS.md"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RET", "C4"]
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+# Модули создаются в M2/M5; ignore действует только пока модуль отсутствует.
+module = ["qa_agent.db.schema", "qa_agent.data.seed", "qa_agent.graph.review_graph"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
