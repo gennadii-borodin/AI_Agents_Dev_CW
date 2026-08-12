@@ -1,7 +1,9 @@
 """Трассировка вызовов LLM в Phoenix через OpenTelemetry.
 
 Вызов ``setup_tracing`` один раз при старте процесса регистрирует OTLP-экспортёр,
-направленный в локальный Phoenix, и подключает инструменторы LangChain/OpenAI.
+направленный в локальный Phoenix, и подключает инструментор LangChain (он даёт
+спан ``ChatOpenAI`` с сообщениями и токенами). Инструментор OpenAI намеренно
+не включается: он дублирует тот же вызов отдельным спаном ``ChatCompletion``.
 """
 
 from langchain_openai import ChatOpenAI  # noqa: F401 — гарантирует доступность зависимости
@@ -30,7 +32,6 @@ def setup_tracing(
         return
     settings = get_settings()
     from openinference.instrumentation.langchain import LangChainInstrumentor
-    from openinference.instrumentation.openai import OpenAIInstrumentor
     from phoenix.otel import register
 
     target = endpoint or settings.phoenix_collector_endpoint
@@ -60,5 +61,4 @@ def setup_tracing(
         SessionSpanProcessor(), replace_default_processor=False
     )
     LangChainInstrumentor().instrument()
-    OpenAIInstrumentor().instrument()
     _registered = True
