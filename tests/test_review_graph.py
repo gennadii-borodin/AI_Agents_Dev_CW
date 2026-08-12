@@ -142,3 +142,31 @@ def test_create_review_graph_spec(router: ModelRouter, monkeypatch: pytest.Monke
     assert "request_human_approval" in tool_names
     assert captured["skills"] == ["src/qa_agent/skills"]
     assert captured["memory"] == ["src/qa_agent/AGENTS.md"]
+
+
+def test_run_review_attaches_cost_callbacks(
+    router: ModelRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run_review подключает CostTrackingCallback через config при наличии трекера."""
+    from qa_agent.evaluation.metrics import CostTracker
+    from qa_agent.graph.review_graph import run_review
+
+    monkeypatch.setattr("qa_agent.graph.review_graph._validate_inputs", lambda f: None)
+    captured_config: dict[str, Any] = {}
+
+    class _FakeGraph:
+        def invoke(self, inputs: Any, config: Any) -> ReleaseReport:
+            captured_config.update(config)
+            return ReleaseReport(feature="feature-x", decision=ReleaseDecision.GO)
+
+    monkeypatch.setattr(
+        "qa_agent.graph.review_graph.create_review_graph", lambda *a, **k: _FakeGraph()
+    )
+    monkeypatch.setattr("qa_agent.graph.review_graph._db_dsn", lambda: None)
+
+    tracker = CostTracker()
+    report = run_review("feature-x", cost_tracker=tracker)
+
+    assert report.decision is ReleaseDecision.GO
+    assert "callbacks" in captured_config
+    assert captured_config["callbacks"][0].__class__.__name__ == "CostTrackingCallback"

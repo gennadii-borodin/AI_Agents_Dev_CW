@@ -21,6 +21,7 @@ from qa_agent.agents import SUPERVISOR_SYSTEM_PROMPT, build_subagents
 from qa_agent.config import PROJECT_ROOT, get_settings
 from qa_agent.db.repository import fetch_requirements
 from qa_agent.db.schema import get_engine
+from qa_agent.evaluation.metrics import CostTracker, CostTrackingCallback
 from qa_agent.llm.router import TaskTier, get_router
 from qa_agent.models.report import ReleaseDecision, ReleaseReport
 from qa_agent.tools.agent_tools import AGENT_TOOLS
@@ -119,7 +120,11 @@ def _validate_inputs(feature: str) -> ReleaseReport | None:
     return None
 
 
-def run_review(feature: str, output_dir: str | None = None) -> ReleaseReport:
+def run_review(
+    feature: str,
+    output_dir: str | None = None,
+    cost_tracker: CostTracker | None = None,
+) -> ReleaseReport:
     """Запускает полный QA-review фичи и возвращает release quality report.
 
     Branch 1 — пустые/невалидные данные → отчёт Error без вызова LLM.
@@ -129,6 +134,8 @@ def run_review(feature: str, output_dir: str | None = None) -> ReleaseReport:
     Args:
         feature: имя фичи.
         output_dir: каталог для отчётов.
+        cost_tracker: опциональный трекер стоимости LLM-вызовов; если задан,
+            к графу подключается CostTrackingCallback.
 
     Returns:
         ReleaseReport с рекомендацией и сводками.
@@ -144,6 +151,8 @@ def run_review(feature: str, output_dir: str | None = None) -> ReleaseReport:
     )
     inputs: Any = {"messages": [("user", user_msg)]}
     config: Any = {"configurable": {"thread_id": feature}}
+    if cost_tracker is not None:
+        config["callbacks"] = [CostTrackingCallback(cost_tracker)]
 
     if dsn is None:
         graph = create_review_graph(feature, output_dir=output_dir)

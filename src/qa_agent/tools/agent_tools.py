@@ -7,11 +7,25 @@
 from langchain_core.tools import tool
 from pydantic import TypeAdapter
 
+from qa_agent.config import get_settings
+from qa_agent.evaluation.retry import ResilienceConfig, make_resilient
 from qa_agent.models.results import DuplicateCandidate
 from qa_agent.tools.check_requirements_coverage import check_requirements_coverage
 from qa_agent.tools.evaluate_quality_gate import evaluate_quality_gate
 from qa_agent.tools.find_duplicate_cases import find_duplicate_cases
 from qa_agent.tools.retrieve_qa_rules import retrieve_qa_rules
+
+# Устойчивость детерминированного слоя: retry + circuit breaker (M6).
+_resilience = ResilienceConfig(
+    max_attempts=max(1, get_settings().max_retries),
+    backoff_base=0.5,
+    failure_threshold=5,
+    reset_timeout=30.0,
+)
+_resilient_coverage = make_resilient(check_requirements_coverage, _resilience)
+_resilient_rules = make_resilient(retrieve_qa_rules, _resilience)
+_resilient_dupes = make_resilient(find_duplicate_cases, _resilience)
+_resilient_quality = make_resilient(evaluate_quality_gate, _resilience)
 
 
 @tool
@@ -22,7 +36,7 @@ def tool_check_requirements_coverage() -> str:
     кандидатов-пробелов (kind: no_tests/negative_only/indirect_only).
     Используй для верификации «реального» покрытия требований.
     """
-    return check_requirements_coverage().model_dump_json()
+    return _resilient_coverage().model_dump_json()
 
 
 @tool
@@ -37,7 +51,7 @@ def tool_retrieve_qa_rules(query: str, top_k: int = 5) -> str:
     Возвращает JSON со списком найденных чанков (section, content, score).
     При необходимости уточни query и повтори поиск.
     """
-    return retrieve_qa_rules(query, top_k=top_k).model_dump_json()
+    return _resilient_rules(query, top_k=top_k).model_dump_json()
 
 
 @tool
@@ -50,7 +64,7 @@ def tool_find_duplicate_cases(threshold: float = 0.5) -> str:
     Возвращает JSON со списком пар (case_a, case_b, similarity, reason).
     Семантическое подтверждение дублей — за твоим суждением.
     """
-    payload = find_duplicate_cases(threshold=threshold)
+    payload = _resilient_dupes(threshold=threshold)
     return TypeAdapter(list[DuplicateCandidate]).dump_json(payload).decode("utf-8")
 
 
@@ -62,7 +76,7 @@ def tool_evaluate_quality_gate() -> str:
     (валидность id, длина title, обязательные поля, шаги с expected_result,
     запрещённые формулировки). Семантику дооценивай сам.
     """
-    return evaluate_quality_gate().model_dump_json()
+    return _resilient_quality().model_dump_json()
 
 
 AGENT_TOOLS = [
