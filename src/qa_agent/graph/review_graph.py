@@ -25,6 +25,7 @@ from qa_agent.evaluation.metrics import CostTracker, CostTrackingCallback
 from qa_agent.llm.router import TaskTier, get_router
 from qa_agent.models.report import ReleaseDecision, ReleaseReport
 from qa_agent.tools.agent_tools import AGENT_TOOLS
+from qa_agent.tracing.spans import span, traced
 
 
 @tool
@@ -80,34 +81,6 @@ def create_review_graph(
     )
 
 
-def _extract_report(result: object) -> ReleaseReport:
-    """Извлекает ReleaseReport из вывода графа (наиболее надёжным способом)."""
-    if isinstance(result, ReleaseReport):
-        return result
-    if isinstance(result, dict):
-        structured = result.get("structured_response")
-        report = _coerce_report(structured)
-        if report is not None:
-            return report
-    messages = (
-        result.get("messages") if isinstance(result, dict) else None
-    )
-    if messages is None and hasattr(result, "messages"):
-        messages = result.messages
-    if not messages:
-        return ReleaseReport(decision=ReleaseDecision.ERROR, rationale="Пустой ответ агента.")
-    last = messages[-1]
-    if isinstance(last, ReleaseReport):
-        return last
-    if isinstance(last, AIMessage) and isinstance(last.content, ReleaseReport):
-        return last.content
-    coerced = _coerce_report(last)
-    if coerced is not None:
-        return coerced
-    text = last.content if isinstance(last, AIMessage) else str(last)
-    return ReleaseReport(decision=ReleaseDecision.ERROR, rationale=str(text)[:500])
-
-
 def _coerce_report(value: object) -> ReleaseReport | None:
     """Приводит значение к ReleaseReport: уже объект, dict через model_validate."""
     if isinstance(value, ReleaseReport):
@@ -122,6 +95,7 @@ def _coerce_report(value: object) -> ReleaseReport | None:
     return None
 
 
+@traced("qa_review.validate_inputs")
 def _validate_inputs(feature: str) -> ReleaseReport | None:
     """Branch 1: ранний выход при отсутствии/пустоте входных данных."""
     try:
@@ -142,6 +116,7 @@ def _validate_inputs(feature: str) -> ReleaseReport | None:
     return None
 
 
+@traced("qa_review.run_review")
 def run_review(
     feature: str,
     cost_tracker: CostTracker | None = None,
@@ -200,30 +175,67 @@ def run_review(
 def _run_graph(graph: Any, inputs: Any, config: Any, feature: str) -> ReleaseReport:
     """Выполняет граф с обработкой human-gate (GraphInterrupt)."""
     report: ReleaseReport | None = None
-    try:
-        result = graph.invoke(inputs, config)
-        report = _extract_report(result)
-    except GraphInterrupt:
-        for _ in range(3):
-            _ask_human(feature)
-            try:
-                result = graph.invoke(None, config)
-                report = _extract_report(result)
-                break
-            except GraphInterrupt:
-                continue
-        else:
-            report = ReleaseReport(
-                feature=feature,
-                decision=ReleaseDecision.NO_GO,
-                needs_human_approval=True,
-                rationale="Подтверждение человека не получено (превышен лимит попыток).",
-            )
+    with span("qa_review.run_graph", {"qa_review.feature": feature}) as sp:
+        try:
+            result = graph.invoke(inputs, config)
+            report = _extract_report(result)
+        except GraphInterrupt:
+            attempts = 0
+            for _ in range(3):
+                attempts += 1
+                _ask_human(feature)
+                try:
+                    result = graph.invoke(None, config)
+                    report = _extract_report(result)
+                    break
+                except GraphInterrupt:
+                    continue
+            else:
+                report = ReleaseReport(
+                    feature=feature,
+                    decision=ReleaseDecision.NO_GO,
+                    needs_human_approval=True,
+                    rationale="Подтверждение человека не получено (превышен лимит попыток).",
+                )
+            sp.set_attribute("qa_review.human_attempts", attempts)
+        sp.set_attribute(
+            "qa_review.decision", report.decision.value if report else "none"
+        )
     return report or ReleaseReport(
         feature=feature, decision=ReleaseDecision.ERROR, rationale="Агент не вернул отчёт."
     )
 
 
+@traced("qa_review.extract_report")
+def _extract_report(result: object) -> ReleaseReport:
+    """Извлекает ReleaseReport из вывода графа (наиболее надёжным способом)."""
+    if isinstance(result, ReleaseReport):
+        return result
+    if isinstance(result, dict):
+        structured = result.get("structured_response")
+        report = _coerce_report(structured)
+        if report is not None:
+            return report
+    messages = (
+        result.get("messages") if isinstance(result, dict) else None
+    )
+    if messages is None and hasattr(result, "messages"):
+        messages = result.messages
+    if not messages:
+        return ReleaseReport(decision=ReleaseDecision.ERROR, rationale="Пустой ответ агента.")
+    last = messages[-1]
+    if isinstance(last, ReleaseReport):
+        return last
+    if isinstance(last, AIMessage) and isinstance(last.content, ReleaseReport):
+        return last.content
+    coerced = _coerce_report(last)
+    if coerced is not None:
+        return coerced
+    text = last.content if isinstance(last, AIMessage) else str(last)
+    return ReleaseReport(decision=ReleaseDecision.ERROR, rationale=str(text)[:500])
+
+
+@traced("qa_review.human_gate")
 def _ask_human(feature: str) -> str:
     """Запрашивает решение человека (через stdin в интерактивном режиме)."""
     try:

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from qa_agent.tools.errors import ToolError
+from qa_agent.tracing.spans import span
 
 # Транзиентные исключения, при которых имеет смысл повторить попытку.
 _RETRYABLE = (ConnectionError, TimeoutError, OSError)
@@ -35,13 +36,23 @@ def with_retry[T](
     def wrapper(*args: Any, **kwargs: Any) -> T:
         last_exc: BaseException | None = None
         for attempt in range(max(1, max_attempts)):
-            try:
-                return func(*args, **kwargs)
-            except Exception as exc:  # noqa: BLE001
-                last_exc = exc
-                if not _is_retryable(exc) or attempt == max_attempts - 1:
-                    break
-                sleep(backoff_base * (2**attempt))
+            with span(
+                "resilience.retry",
+                {
+                    "resilience.function": func.__name__,
+                    "resilience.attempt": attempt + 1,
+                    "resilience.max_attempts": max(1, max_attempts),
+                },
+            ) as sp:
+                try:
+                    return func(*args, **kwargs)
+                except Exception as exc:  # noqa: BLE001
+                    last_exc = exc
+                    if not _is_retryable(exc) or attempt == max_attempts - 1:
+                        sp.set_attribute("resilience.retryable", False)
+                        break
+                    sp.set_attribute("resilience.retryable", True)
+                    sleep(backoff_base * (2**attempt))
         assert last_exc is not None
         raise last_exc
 
@@ -86,16 +97,29 @@ class CircuitBreaker:
 
         def wrapper(*args: Any, **kwargs: Any) -> T:
             if not self.allow():
-                raise CircuitBreakerOpenError(
-                    "Circuit breaker открыт: сервис недоступен, повторите позже."
-                )
-            try:
-                result = func(*args, **kwargs)
-            except Exception:  # noqa: BLE001
-                self._record_failure()
-                raise
-            self._record_success()
-            return result
+                with span(
+                    "resilience.circuit_breaker",
+                    {
+                        "resilience.function": func.__name__,
+                        "resilience.circuit_open": True,
+                    },
+                ):
+                    raise CircuitBreakerOpenError(
+                        "Circuit breaker открыт: сервис недоступен, повторите позже."
+                    )
+            with span(
+                "resilience.circuit_breaker",
+                {"resilience.function": func.__name__, "resilience.circuit_open": False},
+            ) as sp:
+                try:
+                    result = func(*args, **kwargs)
+                except Exception:  # noqa: BLE001
+                    self._record_failure()
+                    sp.set_attribute("resilience.result", "failure")
+                    raise
+                self._record_success()
+                sp.set_attribute("resilience.result", "success")
+                return result
 
         wrapper.__name__ = getattr(func, "__name__", "wrapped")
         return wrapper

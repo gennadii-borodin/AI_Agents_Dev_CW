@@ -10,6 +10,7 @@ from pathlib import Path
 
 from qa_agent.config import get_settings
 from qa_agent.models.report import ReleaseDecision, ReleaseReport
+from qa_agent.tracing.spans import span
 
 _DECISION_EMOJI: dict[ReleaseDecision, str] = {
     ReleaseDecision.GO: "GO",
@@ -96,11 +97,20 @@ def write_report(
     slug = _slug(report.feature)
     json_path = base / f"{slug}.report.json"
     md_path = base / f"{slug}.report.md"
-    json_path.write_text(
-        report.model_dump_json(indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    md_path.write_text(render_markdown(report), encoding="utf-8")
+    with span(
+        "reporting.write_report",
+        {
+            "report.feature": report.feature,
+            "report.decision": report.decision.value,
+        },
+    ) as sp:
+        json_path.write_text(
+            report.model_dump_json(indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        md_path.write_text(render_markdown(report), encoding="utf-8")
+        sp.set_attribute("report.json_bytes", json_path.stat().st_size)
+        sp.set_attribute("report.md_bytes", md_path.stat().st_size)
     return json_path, md_path
 
 

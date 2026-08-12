@@ -43,6 +43,9 @@ def seed(
 ) -> None:
     """Загрузить входные данные и сидировать БД."""
     from qa_agent.data.seed import seed_all
+    from qa_agent.tracing import setup_tracing
+
+    setup_tracing()
 
     seed_all(
         requirements_path=requirements,
