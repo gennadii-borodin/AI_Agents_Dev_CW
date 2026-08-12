@@ -29,3 +29,6 @@ data/*.md
 # OS
 .DS_Store
 Thumbs.db
+# Traces / large tool results
+*.jsonl
+large_tool_results/
