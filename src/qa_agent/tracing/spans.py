@@ -11,13 +11,19 @@ breaker) — остаются «невидимыми» для наблюдаем
 
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
+from openinference.semconv.trace import SpanAttributes
 from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
 
 _TRACER_NAME = "qa_agent"
 
 T = TypeVar("T")
+
+OpenInferenceSpanKind = Literal["AGENT", "CHAIN", "TOOL", "RETRIEVER", "EMBEDDING", "LLM"]
+
+_OI_SPAN_KIND_ATTR = SpanAttributes.OPENINFERENCE_SPAN_KIND
 
 
 def get_tracer() -> trace.Tracer:
@@ -41,25 +47,41 @@ def _to_attrs(attributes: Mapping[str, Any] | None) -> dict[str, Any]:
 
 
 @contextmanager
-def span(name: str, attributes: Mapping[str, Any] | None = None) -> Iterator[trace.Span]:
-    """Открывает именованный спан; исключения фиксируются SDK автоматически.
+def span(
+    name: str,
+    attributes: Mapping[str, Any] | None = None,
+    kind: OpenInferenceSpanKind = "CHAIN",
+) -> Iterator[trace.Span]:
+    """Открывает именованный спан с корректным OpenInference-типом и статусом.
 
     Args:
         name: имя спана (рекомендуется префикс по подсистеме, напр. ``db.``).
         attributes: опциональные атрибуты спана (примитивы OpenTelemetry).
+        kind: OpenInference span kind (CHAIN/AGENT/TOOL/RETRIEVER/EMBEDDING/LLM).
+            Без него Phoenix классифицирует спан как UNKNOWN.
     """
-    with get_tracer().start_as_current_span(name, attributes=_to_attrs(attributes)) as sp:
-        yield sp
+    attrs = _to_attrs(attributes)
+    attrs[_OI_SPAN_KIND_ATTR] = kind
+    with get_tracer().start_as_current_span(name, attributes=attrs) as sp:
+        try:
+            yield sp
+            sp.set_status(Status(StatusCode.OK))
+        except Exception as exc:
+            sp.record_exception(exc)
+            sp.set_status(Status(StatusCode.ERROR, str(exc)))
+            raise
 
 
 def traced(
     span_name: str | None = None,
+    kind: OpenInferenceSpanKind = "CHAIN",
     **default_attributes: Any,
 ) -> Callable[[Callable[..., T]], Callable[..., T]]:
     """Декоратор: оборачивает функцию именованным спаном.
 
     Атрибуты ``code.function`` и ``code.namespace`` проставляются автоматически;
-    дополнительные атрибуты можно передать при декорировании.
+    дополнительные атрибуты можно передать при декорировании. Спан получает
+    корректный OpenInference-тип и статус OK/ERROR.
     """
     def decorator(func: Callable[..., T]) -> Callable[..., T]:
         name = span_name or func.__name__
@@ -68,8 +90,16 @@ def traced(
             attrs = _to_attrs(default_attributes)
             attrs["code.function"] = func.__name__
             attrs["code.namespace"] = func.__module__
-            with get_tracer().start_as_current_span(name, attributes=attrs):
-                return func(*args, **kwargs)
+            attrs[_OI_SPAN_KIND_ATTR] = kind
+            with get_tracer().start_as_current_span(name, attributes=attrs) as sp:
+                try:
+                    result = func(*args, **kwargs)
+                    sp.set_status(Status(StatusCode.OK))
+                    return result
+                except Exception as exc:
+                    sp.record_exception(exc)
+                    sp.set_status(Status(StatusCode.ERROR, str(exc)))
+                    raise
 
         wrapper.__name__ = func.__name__
         wrapper.__doc__ = func.__doc__
@@ -79,4 +109,4 @@ def traced(
     return decorator
 
 
-__all__ = ["get_tracer", "span", "traced"]
+__all__ = ["get_tracer", "span", "traced", "OpenInferenceSpanKind"]

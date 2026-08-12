@@ -11,7 +11,7 @@ from qa_agent.models.test_cases import TestCase
 from qa_agent.tracing.spans import span, traced
 
 
-@traced("db.reset_all")
+@traced("db.reset_all", kind="TOOL")
 def reset_all(engine: Engine) -> None:
     """Очищает таблицы данных в порядке, соблюдающем внешние ключи."""
     tables = (test_cases, qa_rule_chunks, requirement_docs, requirements)
@@ -20,7 +20,7 @@ def reset_all(engine: Engine) -> None:
             conn.execute(table.delete())
 
 
-@traced("db.upsert_requirements")
+@traced("db.upsert_requirements", kind="TOOL")
 def upsert_requirements(engine: Engine, items: list[Requirement]) -> int:
     """Вставляет или обновляет требования. Возвращает число строк."""
     if not items:
@@ -54,7 +54,7 @@ def upsert_requirements(engine: Engine, items: list[Requirement]) -> int:
     return result.rowcount or len(rows)
 
 
-@traced("db.upsert_test_cases")
+@traced("db.upsert_test_cases", kind="TOOL")
 def upsert_test_cases(engine: Engine, items: list[TestCase]) -> int:
     """Вставляет или обновляет тест-кейсы. Возвращает число строк."""
     if not items:
@@ -100,7 +100,7 @@ def upsert_test_cases(engine: Engine, items: list[TestCase]) -> int:
     return result.rowcount or len(rows)
 
 
-@traced("db.upsert_rule_chunks")
+@traced("db.upsert_rule_chunks", kind="TOOL")
 def upsert_rule_chunks(
     engine: Engine,
     chunks: list[RuleChunk],
@@ -133,7 +133,7 @@ def upsert_rule_chunks(
     return result.rowcount or len(rows)
 
 
-@traced("db.upsert_requirement_docs")
+@traced("db.upsert_requirement_docs", kind="TOOL")
 def upsert_requirement_docs(
     engine: Engine,
     docs: list[tuple[str, str]],
@@ -164,7 +164,7 @@ def upsert_requirement_docs(
     return result.rowcount or len(rows)
 
 
-@traced("db.count_rows")
+@traced("db.count_rows", kind="TOOL")
 def count_rows(engine: Engine) -> dict[str, int]:
     """Возвращает количество строк по каждой таблице данных."""
     tables = {
@@ -180,7 +180,7 @@ def count_rows(engine: Engine) -> dict[str, int]:
         }
 
 
-@traced("db.fetch_requirements")
+@traced("db.fetch_requirements", kind="TOOL")
 def fetch_requirements(engine: Engine) -> list[Requirement]:
     """Загружает все требования из БД как pydantic-модели."""
     with engine.connect() as conn:
@@ -188,7 +188,7 @@ def fetch_requirements(engine: Engine) -> list[Requirement]:
     return [Requirement.model_validate(dict(row)) for row in rows]
 
 
-@traced("db.fetch_test_cases")
+@traced("db.fetch_test_cases", kind="TOOL")
 def fetch_test_cases(engine: Engine) -> list[TestCase]:
     """Загружает все тест-кейсы из БД как pydantic-модели."""
     with engine.connect() as conn:
@@ -209,6 +209,7 @@ def fetch_rule_chunks(
     with span(
         "db.fetch_rule_chunks",
         {"db.has_query_vector": query_vector is not None, "db.top_k": top_k},
+        kind="TOOL",
     ) as sp:
         if query_vector is None:
             with engine.connect() as conn:
@@ -254,6 +255,7 @@ def fetch_requirement_docs(
     with span(
         "db.fetch_requirement_docs",
         {"db.has_query_vector": query_vector is not None, "db.top_k": top_k},
+        kind="TOOL",
     ) as sp:
         if query_vector is None:
             with engine.connect() as conn:

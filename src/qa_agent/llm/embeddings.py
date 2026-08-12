@@ -36,7 +36,11 @@ def embed_documents(client: EmbeddingsClient, texts: list[str]) -> list[list[flo
     """
     if not texts:
         raise ValueError("Список текстов для эмбеддинга пуст.")
-    with span("embeddings.embed_documents", {"embeddings.texts": len(texts)}) as sp:
+    with span(
+        "embeddings.embed_documents",
+        {"embeddings.texts": len(texts)},
+        kind="EMBEDDING",
+    ) as sp:
         vectors: list[list[float]] = []
         batches = 0
         for start in range(0, len(texts), _EMBED_BATCH):
