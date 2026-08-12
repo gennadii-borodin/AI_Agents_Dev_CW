@@ -26,7 +26,7 @@ services:
   app:
     build: .
     environment:
-      DATABASE_URL: postgresql://${POSTGRES_USER:-qa}:${POSTGRES_PASSWORD:-qa}@postgres:5432/${POSTGRES_DB:-qa_agent}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-qa}:${POSTGRES_PASSWORD:-qa}@postgres:5432/${POSTGRES_DB:-qa_agent}
       PHOENIX_COLLECTOR_ENDPOINT: http://phoenix:6006
       ROUTERAI_API_KEY: ${ROUTERAI_API_KEY:-}
     volumes:

@@ -1,0 +1,129 @@
+"""Репозиторий: загрузка и чтение данных в PostgreSQL."""
+
+from sqlalchemy import func, insert, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.engine import Engine
+
+from qa_agent.db.schema import qa_rule_chunks, requirement_docs, requirements, test_cases
+from qa_agent.models.requirements import Requirement
+from qa_agent.models.rules import RuleChunk
+from qa_agent.models.test_cases import TestCase
+
+
+def reset_all(engine: Engine) -> None:
+    """Очищает таблицы данных в порядке, соблюдающем внешние ключи."""
+    tables = (test_cases, qa_rule_chunks, requirement_docs, requirements)
+    with engine.begin() as conn:
+        for table in tables:
+            conn.execute(table.delete())
+
+
+def upsert_requirements(engine: Engine, items: list[Requirement]) -> int:
+    """Вставляет или обновляет требования. Возвращает число строк."""
+    if not items:
+        return 0
+    rows = [
+        {
+            "requirement_id": item.requirement_id,
+            "title": item.title,
+            "requirement_text": item.requirement_text,
+            "category": item.category,
+            "priority": item.priority.value,
+            "qa_requirements_review": item.qa_requirements_review,
+            "rejection_reason": item.rejection_reason,
+        }
+        for item in items
+    ]
+    statement = pg_insert(requirements).values(rows)
+    statement = statement.on_conflict_do_update(
+        index_elements=[requirements.c.requirement_id],
+        set_={
+            "title": statement.excluded.title,
+            "requirement_text": statement.excluded.requirement_text,
+            "category": statement.excluded.category,
+            "priority": statement.excluded.priority,
+            "qa_requirements_review": statement.excluded.qa_requirements_review,
+            "rejection_reason": statement.excluded.rejection_reason,
+        },
+    )
+    with engine.begin() as conn:
+        result = conn.execute(statement)
+    return result.rowcount or len(rows)
+
+
+def upsert_test_cases(engine: Engine, items: list[TestCase]) -> int:
+    """Вставляет или обновляет тест-кейсы. Возвращает число строк."""
+    if not items:
+        return 0
+    rows = [
+        {
+            "test_case_id": item.test_case_id,
+            "req": item.req,
+            "title": item.title,
+            "description": item.description,
+            "preconditions": item.preconditions,
+            "test_data": item.test_data,
+            "steps": item.steps,
+            "expected_result": item.expected_result,
+            "priority": item.priority,
+            "test_type": item.test_type,
+            "design_quality": item.design_quality,
+            "qa_review": item.qa_review,
+            "review_comment": item.review_comment,
+        }
+        for item in items
+    ]
+    statement = pg_insert(test_cases).values(rows)
+    statement = statement.on_conflict_do_update(
+        index_elements=[test_cases.c.test_case_id],
+        set_={
+            "req": statement.excluded.req,
+            "title": statement.excluded.title,
+            "description": statement.excluded.description,
+            "preconditions": statement.excluded.preconditions,
+            "test_data": statement.excluded.test_data,
+            "steps": statement.excluded.steps,
+            "expected_result": statement.excluded.expected_result,
+            "priority": statement.excluded.priority,
+            "test_type": statement.excluded.test_type,
+            "design_quality": statement.excluded.design_quality,
+            "qa_review": statement.excluded.qa_review,
+            "review_comment": statement.excluded.review_comment,
+        },
+    )
+    with engine.begin() as conn:
+        result = conn.execute(statement)
+    return result.rowcount or len(rows)
+
+
+def upsert_rule_chunks(engine: Engine, chunks: list[RuleChunk]) -> int:
+    """Вставляет чанки правил. Возвращает число строк."""
+    if not chunks:
+        return 0
+    rows = [
+        {
+            "section": chunk.section,
+            "source_ref": chunk.source_ref,
+            "content": chunk.content,
+        }
+        for chunk in chunks
+    ]
+    statement = insert(qa_rule_chunks).values(rows)
+    with engine.begin() as conn:
+        result = conn.execute(statement)
+    return result.rowcount or len(rows)
+
+
+def count_rows(engine: Engine) -> dict[str, int]:
+    """Возвращает количество строк по каждой таблице данных."""
+    tables = {
+        "requirements": requirements,
+        "test_cases": test_cases,
+        "qa_rule_chunks": qa_rule_chunks,
+        "requirement_docs": requirement_docs,
+    }
+    with engine.connect() as conn:
+        return {
+            name: conn.scalar(select(func.count()).select_from(table)) or 0
+            for name, table in tables.items()
+        }

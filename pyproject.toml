@@ -56,10 +56,13 @@ strict = true
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-# Модули создаются в M2/M5; ignore действует только пока модуль отсутствует.
-module = ["qa_agent.db.schema", "qa_agent.data.seed", "qa_agent.graph.review_graph"]
+# Модуль создаётся в M5; ignore действует только пока модуль отсутствует.
+module = ["qa_agent.graph.review_graph"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+filterwarnings = [
+    "ignore::pytest.PytestCollectionWarning",
+]

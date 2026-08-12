@@ -27,7 +27,7 @@ class Settings(BaseSettings):
     model_embedding: str = "openai/text-embedding-3-small"
 
     # PostgreSQL
-    database_url: str = "postgresql://qa:qa@localhost:5432/qa_agent"
+    database_url: str = "postgresql+psycopg://qa:qa@localhost:5432/qa_agent"
 
     # Phoenix
     phoenix_host: str = "localhost"
