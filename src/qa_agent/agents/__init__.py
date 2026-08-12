@@ -28,7 +28,9 @@ SUPERVISOR_SYSTEM_PROMPT = """Ты — QA Review Supervisor. Твоя задач
   тест-кейсы, требования и правила.
 - Ты ОБЯЗАН вызвать coverage_analyst, test_design_analyst и standards_analyst
   через инструмент task. Не сокращай этот список.
-- Возвращай структурированный отчёт через response_format (ReleaseReport).
+- Итоговый release quality report возвращай ТОЛЬКО через вызов инструмента
+  submit_release_report (заполни все поля ReleaseReport на основе данных
+  субагентов). Не возвращай отчёт в виде простого текста.
 - Если решение Go with risks / No-Go — установи needs_human_approval=True.
 - Формулируй выводы на русском, в терминах QA.
 """

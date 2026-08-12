@@ -20,7 +20,7 @@ from deepagents import (
 from deepagents.backends import FilesystemBackend
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage
-from langchain_core.tools import tool
+from langchain_core.tools import StructuredTool, tool
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.errors import GraphInterrupt
 
@@ -48,6 +48,24 @@ def request_human_approval(reason: str) -> str:
         reason: обоснование, почему требуется подтверждение человека.
     """
     return f"Требуется подтверждение человека: {reason}"
+
+
+def _submit_release_report(**_kwargs: Any) -> str:
+    """Принимает итоговый release quality report (вызывается супервизором)."""
+    return "Release quality report принят."
+
+
+submit_release_report = StructuredTool.from_function(
+    name="submit_release_report",
+    description=(
+        "Верни итоговый release quality report по результатам QA-review. "
+        "ОБЯЗАТЕЛЬНО вызови этот инструмент как финальный шаг, заполнив все поля "
+        "ReleaseReport на основе выводов субагентов (coverage, test_design, "
+        "standards, risks, blockers, decision, needs_human_approval)."
+    ),
+    args_schema=ReleaseReport,
+    func=_submit_release_report,
+)
 
 
 def _db_dsn() -> str | None:
@@ -80,7 +98,7 @@ def create_review_graph(
     backend = FilesystemBackend(root_dir=PROJECT_ROOT)
     return create_deep_agent(
         model=supervisor_model,
-        tools=[*AGENT_TOOLS, request_human_approval],
+        tools=[*AGENT_TOOLS, request_human_approval, submit_release_report],
         system_prompt=SUPERVISOR_SYSTEM_PROMPT,
         subagents=build_subagents(),
         skills=["src/qa_agent/skills"],
@@ -153,11 +171,8 @@ def run_review(
     dsn = _db_dsn()
     user_msg = (
         f"Проведи комплексный QA-review фичи «{feature}». Используй субагентов и "
-        f"инструменты. В финальном ответе верни release quality report СТРОГО в виде "
-        f"JSON-объекта (без лишнего текста до и после), соответствующего схеме "
-        f"ReleaseReport: {{feature, decision (Go|Go with risks|No-Go|Error), "
-        f"coverage, test_design, standards, risks, blockers, rationale, "
-        f"needs_human_approval}}."
+        f"инструменты. В конце ОБЯЗАТЕЛЬНО вызови инструмент submit_release_report, "
+        f"заполнив все поля ReleaseReport на основе реальных данных от субагентов."
     )
     inputs: Any = {"messages": [("user", user_msg)]}
     config: Any = {"configurable": {"thread_id": feature}}
@@ -264,6 +279,21 @@ def _parse_report_json(text: str) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def _report_from_tool_calls(messages: object) -> ReleaseReport | None:
+    """Ищет вызов submit_release_report и парсит его аргументы в ReleaseReport."""
+    if not isinstance(messages, list):
+        return None
+    for msg in messages:
+        if not isinstance(msg, AIMessage):
+            continue
+        for tc in msg.tool_calls or []:
+            if tc.get("name") == "submit_release_report":
+                coerced = _coerce_report(tc.get("args"))
+                if coerced is not None:
+                    return coerced
+    return None
+
+
 @traced("qa_review.extract_report")
 def _extract_report(result: object) -> ReleaseReport:
     """Извлекает ReleaseReport из вывода графа (наиболее надёжным способом)."""
@@ -281,6 +311,9 @@ def _extract_report(result: object) -> ReleaseReport:
         messages = result.messages
     if not messages:
         return ReleaseReport(decision=ReleaseDecision.ERROR, rationale="Пустой ответ агента.")
+    tool_report = _report_from_tool_calls(messages)
+    if tool_report is not None:
+        return tool_report
     last = messages[-1]
     if isinstance(last, ReleaseReport):
         return last

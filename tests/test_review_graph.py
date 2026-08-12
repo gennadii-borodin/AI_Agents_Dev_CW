@@ -140,6 +140,7 @@ def test_create_review_graph_spec(router: ModelRouter, monkeypatch: pytest.Monke
     assert captured["interrupt_on"] == {"request_human_approval": True}
     tool_names = [t.name for t in captured["tools"]]
     assert "request_human_approval" in tool_names
+    assert "submit_release_report" in tool_names
     assert captured["skills"] == ["src/qa_agent/skills"]
     assert captured["memory"] == ["src/qa_agent/AGENTS.md"]
 
@@ -225,3 +226,36 @@ def test_extract_report_json_with_fence() -> None:
     result = _extract_report({"messages": [AIMessage(content=text)]})
     assert result.decision is ReleaseDecision.NO_GO
     assert result.rationale == "blocker"
+
+
+def test_extract_report_from_tool_call() -> None:
+    """Вызов инструмента submit_release_report парсится в ReleaseReport."""
+    from qa_agent.graph.review_graph import _extract_report
+
+    args = {
+        "feature": "f",
+        "decision": "Go with risks",
+        "rationale": "ок",
+        "risks": ["r1"],
+        "needs_human_approval": True,
+    }
+    call = {"name": "submit_release_report", "args": args, "id": "c1", "type": "tool_call"}
+    msg = AIMessage(content="", tool_calls=[call])
+    result = _extract_report({"messages": [msg]})
+    assert result.decision is ReleaseDecision.GO_WITH_RISKS
+    assert result.feature == "f"
+    assert result.risks == ["r1"]
+    assert result.needs_human_approval is True
+
+
+def test_extract_report_tool_call_priority_over_text() -> None:
+    """Tool-call имеет приоритет над текстом последнего сообщения."""
+    from qa_agent.graph.review_graph import _extract_report
+
+    args = {"feature": "f", "decision": "Go", "rationale": "ok"}
+    call2 = {"name": "submit_release_report", "args": args, "id": "c1", "type": "tool_call"}
+    tool_msg = AIMessage(content="", tool_calls=[call2])
+    text_msg = AIMessage(content="какой-то промежуточный текст")
+    result = _extract_report({"messages": [text_msg, tool_msg]})
+    assert result.decision is ReleaseDecision.GO
+    assert result.rationale == "ok"
