@@ -71,9 +71,11 @@ def review(
     tracker = None if no_cost else CostTracker()
     from qa_agent.tracing.session import session_scope
 
-    with session_scope(feature):
+    with session_scope(feature) as session_id:
         report = run_review(feature=feature, cost_tracker=tracker)
-    json_path, md_path = write_report(report, output_dir=output)
+    json_path, md_path = write_report(
+        report, output_dir=output, session_id=session_id
+    )
 
     typer.echo(f"Решение: {report.decision.value}")
     typer.echo(f"Отчёт (JSON): {json_path}")

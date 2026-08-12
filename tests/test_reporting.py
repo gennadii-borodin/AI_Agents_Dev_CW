@@ -68,3 +68,12 @@ def test_write_report_default_dir_is_reports(
     )
     json_path, _ = write_report(_sample_report())
     assert json_path.parent == tmp_path
+
+
+def test_write_report_includes_session_id(tmp_path: Path) -> None:
+    """session_id попадает в имя и JSON-, и MD-файла."""
+    json_path, md_path = write_report(
+        _sample_report(), output_dir=tmp_path, session_id="payments-ab12cd34"
+    )
+    assert json_path.name == "payment_refund.payments-ab12cd34.report.json"
+    assert md_path.name == "payment_refund.payments-ab12cd34.report.md"

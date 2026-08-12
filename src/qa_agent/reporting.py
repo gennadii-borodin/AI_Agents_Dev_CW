@@ -83,20 +83,25 @@ def render_markdown(report: ReleaseReport) -> str:
 
 
 def write_report(
-    report: ReleaseReport, output_dir: str | Path | None = None
+    report: ReleaseReport,
+    output_dir: str | Path | None = None,
+    session_id: str | None = None,
 ) -> tuple[Path, Path]:
     """Пишет отчёт в JSON и Markdown; возвращает (json_path, md_path).
 
     Args:
         report: итоговый отчёт агента.
         output_dir: каталог вывода; по умолчанию ``settings.reports_dir``.
+        session_id: опциональный id сессии Phoenix; включается в имя файла
+            для привязки отчёта к соответствующему прогону в наблюдаемости.
     """
     settings = get_settings()
     base = Path(output_dir) if output_dir else settings.reports_dir
     base.mkdir(parents=True, exist_ok=True)
     slug = _slug(report.feature)
-    json_path = base / f"{slug}.report.json"
-    md_path = base / f"{slug}.report.md"
+    session_part = f".{_slug(session_id)}" if session_id else ""
+    json_path = base / f"{slug}{session_part}.report.json"
+    md_path = base / f"{slug}{session_part}.report.md"
     with span(
         "reporting.write_report",
         {
