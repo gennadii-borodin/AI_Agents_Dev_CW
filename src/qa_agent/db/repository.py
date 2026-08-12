@@ -171,3 +171,54 @@ def count_rows(engine: Engine) -> dict[str, int]:
             name: conn.scalar(select(func.count()).select_from(table)) or 0
             for name, table in tables.items()
         }
+
+
+def fetch_requirements(engine: Engine) -> list[Requirement]:
+    """Загружает все требования из БД как pydantic-модели."""
+    with engine.connect() as conn:
+        rows = conn.execute(select(requirements)).mappings().all()
+    return [Requirement.model_validate(dict(row)) for row in rows]
+
+
+def fetch_test_cases(engine: Engine) -> list[TestCase]:
+    """Загружает все тест-кейсы из БД как pydantic-модели."""
+    with engine.connect() as conn:
+        rows = conn.execute(select(test_cases)).mappings().all()
+    return [TestCase.model_validate(dict(row)) for row in rows]
+
+
+def fetch_rule_chunks(
+    engine: Engine,
+    query_vector: list[float] | None = None,
+    top_k: int = 5,
+) -> list[tuple[int, str, str, float]]:
+    """Возвращает чанки правил (chunk_id, section, content, score).
+
+    При передаче ``query_vector`` сортирует по косинусной близости (pgvector)
+    и ограничивает ``top_k``; иначе возвращает все чанки без сортировки.
+    """
+    if query_vector is None:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                select(
+                    qa_rule_chunks.c.chunk_id,
+                    qa_rule_chunks.c.section,
+                    qa_rule_chunks.c.content,
+                )
+            ).all()
+        return [(row[0], row[1], row[2], 0.0) for row in rows]
+    distance = qa_rule_chunks.c.embedding.cosine_distance(query_vector)
+    stmt = (
+        select(
+            qa_rule_chunks.c.chunk_id,
+            qa_rule_chunks.c.section,
+            qa_rule_chunks.c.content,
+            (1 - distance).label("score"),
+        )
+        .where(qa_rule_chunks.c.embedding.isnot(None))
+        .order_by(distance)
+        .limit(top_k)
+    )
+    with engine.connect() as conn:
+        rows = conn.execute(stmt).all()
+    return [(row[0], row[1], row[2], float(row[3])) for row in rows]
