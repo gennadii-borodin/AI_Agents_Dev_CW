@@ -13,10 +13,10 @@ import yaml  # type: ignore[import-untyped]
 SKILLS_DIR = Path(__file__).resolve().parents[1] / "src" / "qa_agent" / "skills"
 
 EXPECTED_SKILLS = {
-    "coverage_analysis",
-    "test_design",
-    "standards_compliance",
-    "release_decision",
+    "coverage-analysis",
+    "test-design",
+    "standards-compliance",
+    "release-decision",
 }
 
 

@@ -50,7 +50,7 @@ def build_subagents() -> list[SubAgent]:
             ),
             tools=shared_tools,
             model=router.chat_model(TaskTier.SENIOR),
-            skills=["coverage_analysis"],
+            skills=["src/qa_agent/skills"],
         ),
         SubAgent(
             name="test_design_analyst",
@@ -68,7 +68,7 @@ def build_subagents() -> list[SubAgent]:
             ),
             tools=shared_tools,
             model=router.chat_model(TaskTier.SENIOR),
-            skills=["test_design"],
+            skills=["src/qa_agent/skills"],
         ),
         SubAgent(
             name="standards_analyst",
@@ -84,7 +84,7 @@ def build_subagents() -> list[SubAgent]:
             ),
             tools=shared_tools,
             model=router.chat_model(TaskTier.JUNIOR),
-            skills=["standards_compliance"],
+            skills=["src/qa_agent/skills"],
         ),
     ]
 

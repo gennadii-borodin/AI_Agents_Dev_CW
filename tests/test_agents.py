@@ -64,17 +64,17 @@ def test_build_subagents_models_and_skills(router: ModelRouter) -> None:
     assert isinstance(model, ChatOpenAI)
     assert model.model_name == "openai/gpt-4o"
     assert "routerai.ru" in str(getattr(model, "openai_api_base", ""))
-    assert coverage["skills"] == ["coverage_analysis"]
+    assert coverage["skills"] == ["src/qa_agent/skills"]
 
     test_design = subs["test_design_analyst"]
     assert isinstance(test_design["model"], ChatOpenAI)
     assert test_design["model"].model_name == "openai/gpt-4o"
-    assert test_design["skills"] == ["test_design"]
+    assert test_design["skills"] == ["src/qa_agent/skills"]
 
     standards = subs["standards_analyst"]
     assert isinstance(standards["model"], ChatOpenAI)
     assert standards["model"].model_name == "openai/gpt-4o-mini"
-    assert standards["skills"] == ["standards_compliance"]
+    assert standards["skills"] == ["src/qa_agent/skills"]
 
 
 def test_build_subagents_have_required_keys(router: ModelRouter) -> None:

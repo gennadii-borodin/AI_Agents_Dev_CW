@@ -1,5 +1,5 @@
 ---
-name: release_decision
+name: release-decision
 description: Процедура принятия релизного решения Go / Go with risks / No-Go на основе метрик.
 ---
 

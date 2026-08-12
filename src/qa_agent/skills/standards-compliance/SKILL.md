@@ -1,5 +1,5 @@
 ---
-name: standards_compliance
+name: standards-compliance
 description: Процедура проверки соответствия тест-кейсов стандартам QA (qa_standarts.md).
 ---
 

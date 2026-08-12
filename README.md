@@ -87,7 +87,7 @@ src/qa_agent/
   tracing/     Phoenix / OpenInference трейсинг
   tools/       4 инструмента (coverage, RAG-rules, duplicates, quality-gate) + LLM-обёртки
   agents/      спеки субагентов и системный промпт супервизора
-  skills/      DeepAgents skills (coverage_analysis, test_design, standards_compliance, release_decision)
+  skills/      DeepAgents skills (coverage-analysis, test-design, standards-compliance, release-decision)
   graph/       create_review_graph + run_review (supervisor + 3 субагента + human-gate)
   evaluation/  метрики (cost tracking), retry/circuit breaker, валидация вывода
   reporting.py генерация JSON/Markdown отчётов

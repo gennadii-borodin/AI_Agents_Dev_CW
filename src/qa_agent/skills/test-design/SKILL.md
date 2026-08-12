@@ -1,5 +1,5 @@
 ---
-name: test_design
+name: test-design
 description: Процедура оценки качества тест-дизайна (oracle, boundary, negative, воспроизводимость).
 ---
 

@@ -157,6 +157,7 @@ def run_review(
         return _run_graph(graph, inputs, config, feature)
 
     with PostgresSaver.from_conn_string(dsn) as saver:
+        saver.setup()
         graph = create_review_graph(feature, checkpointer=saver)
         return _run_graph(graph, inputs, config, feature)
 

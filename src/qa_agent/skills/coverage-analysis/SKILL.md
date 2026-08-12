@@ -1,5 +1,5 @@
 ---
-name: coverage_analysis
+name: coverage-analysis
 description: Процедура верификации покрытия требований тест-кейсами перед релизом.
 ---
 
