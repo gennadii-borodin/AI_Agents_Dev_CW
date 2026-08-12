@@ -222,3 +222,40 @@ def fetch_rule_chunks(
     with engine.connect() as conn:
         rows = conn.execute(stmt).all()
     return [(row[0], row[1], row[2], float(row[3])) for row in rows]
+
+
+def fetch_requirement_docs(
+    engine: Engine,
+    query_vector: list[float] | None = None,
+    top_k: int = 5,
+) -> list[tuple[int, str, str, float]]:
+    """Возвращает документы требований (doc_id, requirement_id, content, score).
+
+    При передаче ``query_vector`` сортирует по косинусной близости (pgvector)
+    и ограничивает ``top_k``; иначе возвращает все документы без сортировки.
+    """
+    if query_vector is None:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                select(
+                    requirement_docs.c.doc_id,
+                    requirement_docs.c.requirement_id,
+                    requirement_docs.c.content,
+                )
+            ).all()
+        return [(row[0], row[1], row[2], 0.0) for row in rows]
+    distance = requirement_docs.c.embedding.cosine_distance(query_vector)
+    stmt = (
+        select(
+            requirement_docs.c.doc_id,
+            requirement_docs.c.requirement_id,
+            requirement_docs.c.content,
+            (1 - distance).label("score"),
+        )
+        .where(requirement_docs.c.embedding.isnot(None))
+        .order_by(distance)
+        .limit(top_k)
+    )
+    with engine.connect() as conn:
+        rows = conn.execute(stmt).all()
+    return [(row[0], row[1], row[2], float(row[3])) for row in rows]

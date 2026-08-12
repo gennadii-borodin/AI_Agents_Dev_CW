@@ -14,6 +14,7 @@ from qa_agent.tools.check_requirements_coverage import check_requirements_covera
 from qa_agent.tools.evaluate_quality_gate import evaluate_quality_gate
 from qa_agent.tools.find_duplicate_cases import find_duplicate_cases
 from qa_agent.tools.retrieve_qa_rules import retrieve_qa_rules
+from qa_agent.tools.retrieve_requirements import retrieve_requirements
 
 # Устойчивость детерминированного слоя: retry + circuit breaker (M6).
 _resilience = ResilienceConfig(
@@ -24,6 +25,7 @@ _resilience = ResilienceConfig(
 )
 _resilient_coverage = make_resilient(check_requirements_coverage, _resilience)
 _resilient_rules = make_resilient(retrieve_qa_rules, _resilience)
+_resilient_reqs = make_resilient(retrieve_requirements, _resilience)
 _resilient_dupes = make_resilient(find_duplicate_cases, _resilience)
 _resilient_quality = make_resilient(evaluate_quality_gate, _resilience)
 
@@ -69,6 +71,22 @@ def tool_find_duplicate_cases(threshold: float = 0.5) -> str:
 
 
 @tool
+def tool_retrieve_requirements(query: str, top_k: int = 5) -> str:
+    """Ищет релевантные требования в базе знаний (RAG, pgvector).
+
+    Args:
+        query: поисковый запрос на естественном языке (например,
+            «требования про возврат платежа и отмену заказа»).
+        top_k: число возвращаемых документов требований.
+
+    Возвращает JSON со списком найденных требований
+    (requirement_id, content, score). При необходимости уточни query
+    и повтори поиск.
+    """
+    return _resilient_reqs(query, top_k=top_k).model_dump_json()
+
+
+@tool
 def tool_evaluate_quality_gate() -> str:
     """Проверяет quality-gate тест-кейсов (формальный чек-лист).
 
@@ -82,9 +100,10 @@ def tool_evaluate_quality_gate() -> str:
 AGENT_TOOLS = [
     tool_check_requirements_coverage,
     tool_retrieve_qa_rules,
+    tool_retrieve_requirements,
     tool_find_duplicate_cases,
     tool_evaluate_quality_gate,
 ]
 
 __all__ = ["AGENT_TOOLS", "tool_check_requirements_coverage", "tool_retrieve_qa_rules",
-           "tool_find_duplicate_cases", "tool_evaluate_quality_gate"]
+           "tool_retrieve_requirements", "tool_find_duplicate_cases", "tool_evaluate_quality_gate"]
