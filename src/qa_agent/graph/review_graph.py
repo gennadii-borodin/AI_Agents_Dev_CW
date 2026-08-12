@@ -211,6 +211,26 @@ def _run_graph(graph: Any, inputs: Any, config: Any, feature: str) -> ReleaseRep
         sp.set_attribute(
             "qa_review.decision", report.decision.value if report else "none"
         )
+        sp.set_attribute("qa_review.supervisor_model", get_settings().model_senior)
+        if report is not None:
+            sp.set_attribute("qa_review.is_error", report.decision is ReleaseDecision.ERROR)
+            sp.set_attribute("qa_review.needs_human_approval", report.needs_human_approval)
+            sp.set_attribute("qa_review.num_risks", len(report.risks or []))
+            sp.set_attribute("qa_review.num_blockers", len(report.blockers or []))
+            cov = report.coverage
+            if cov is not None:
+                sp.set_attribute("qa_review.total_requirements", cov.total_requirements)
+                sp.set_attribute("qa_review.weighted_coverage_pct", cov.weighted_coverage_pct)
+                sp.set_attribute("qa_review.critical_coverage_pct", cov.critical_coverage_pct)
+            td = report.test_design
+            if td is not None:
+                sp.set_attribute("qa_review.test_design_score", td.score)
+            st = report.standards
+            if st is not None:
+                sp.set_attribute("qa_review.standards_compliance_pct", st.compliance_pct)
+                sp.set_attribute("qa_review.blocking_violations", st.blocking_violations)
+        else:
+            sp.set_attribute("qa_review.is_error", True)
     return report or ReleaseReport(
         feature=feature, decision=ReleaseDecision.ERROR, rationale="Агент не вернул отчёт."
     )
