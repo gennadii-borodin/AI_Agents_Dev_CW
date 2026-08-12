@@ -34,7 +34,15 @@ def setup_tracing(
     from phoenix.otel import register
 
     target = endpoint or settings.phoenix_collector_endpoint
-    register(project_name=project_name, endpoint=target, batch=True)
+    target = target.rstrip("/")
+    if not target.endswith("/v1/traces"):
+        target = f"{target}/v1/traces"
+    register(
+        project_name=project_name,
+        endpoint=target,
+        batch=True,
+        protocol="http/protobuf",
+    )
     LangChainInstrumentor().instrument()
     OpenAIInstrumentor().instrument()
     _registered = True

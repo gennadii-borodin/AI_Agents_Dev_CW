@@ -84,6 +84,11 @@ def _extract_report(result: object) -> ReleaseReport:
     """Извлекает ReleaseReport из вывода графа (наиболее надёжным способом)."""
     if isinstance(result, ReleaseReport):
         return result
+    if isinstance(result, dict):
+        structured = result.get("structured_response")
+        report = _coerce_report(structured)
+        if report is not None:
+            return report
     messages = (
         result.get("messages") if isinstance(result, dict) else None
     )
@@ -96,8 +101,25 @@ def _extract_report(result: object) -> ReleaseReport:
         return last
     if isinstance(last, AIMessage) and isinstance(last.content, ReleaseReport):
         return last.content
+    coerced = _coerce_report(last)
+    if coerced is not None:
+        return coerced
     text = last.content if isinstance(last, AIMessage) else str(last)
     return ReleaseReport(decision=ReleaseDecision.ERROR, rationale=str(text)[:500])
+
+
+def _coerce_report(value: object) -> ReleaseReport | None:
+    """Приводит значение к ReleaseReport: уже объект, dict через model_validate."""
+    if isinstance(value, ReleaseReport):
+        return value
+    if isinstance(value, dict):
+        try:
+            return ReleaseReport.model_validate(value)
+        except Exception:  # noqa: BLE001
+            return None
+    if isinstance(value, AIMessage) and isinstance(value.content, ReleaseReport):
+        return value.content
+    return None
 
 
 def _validate_inputs(feature: str) -> ReleaseReport | None:
@@ -156,7 +178,20 @@ def run_review(
         graph = create_review_graph(feature)
         return _run_graph(graph, inputs, config, feature)
 
-    with PostgresSaver.from_conn_string(dsn) as saver:
+    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+    from psycopg import Connection
+    from psycopg.rows import dict_row
+
+    serde = JsonPlusSerializer(
+        allowed_msgpack_modules={
+            ("qa_agent.models.report", "ReleaseReport"),
+            ("qa_agent.models.report", "ReleaseDecision"),
+        }
+    )
+    with Connection.connect(
+        dsn, autocommit=True, prepare_threshold=0, row_factory=dict_row
+    ) as conn:
+        saver = PostgresSaver(conn, serde=serde)
         saver.setup()
         graph = create_review_graph(feature, checkpointer=saver)
         return _run_graph(graph, inputs, config, feature)

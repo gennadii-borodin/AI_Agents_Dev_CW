@@ -170,3 +170,22 @@ def test_run_review_attaches_cost_callbacks(
     assert report.decision is ReleaseDecision.GO
     assert "callbacks" in captured_config
     assert captured_config["callbacks"][0].__class__.__name__ == "CostTrackingCallback"
+
+
+def test_extract_report_structured_response() -> None:
+    """structured_response (как объект) извлекается корректно."""
+    from qa_agent.graph.review_graph import _extract_report
+
+    report = ReleaseReport(decision=ReleaseDecision.GO_WITH_RISKS, feature="f")
+    result = _extract_report({"structured_response": report, "messages": []})
+    assert result is report
+
+
+def test_extract_report_structured_response_dict() -> None:
+    """structured_response-словарь парсится через model_validate."""
+    from qa_agent.graph.review_graph import _extract_report
+
+    payload = {"feature": "f", "decision": "Go", "rationale": "ok"}
+    result = _extract_report({"structured_response": payload, "messages": []})
+    assert result.decision is ReleaseDecision.GO
+    assert result.feature == "f"

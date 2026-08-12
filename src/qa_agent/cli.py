@@ -62,7 +62,9 @@ def review(
     from qa_agent.evaluation.metrics import CostTracker
     from qa_agent.graph.review_graph import run_review
     from qa_agent.reporting import write_report
+    from qa_agent.tracing import setup_tracing
 
+    setup_tracing()
     tracker = None if no_cost else CostTracker()
     report = run_review(feature=feature, cost_tracker=tracker)
     json_path, md_path = write_report(report, output_dir=output)

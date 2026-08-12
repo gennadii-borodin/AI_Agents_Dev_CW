@@ -22,6 +22,14 @@ services:
       - "6006:6006"
     environment:
       PHOENIX_UI_URL: http://localhost:6006
+      PHOENIX_WORKING_DIR: /var/lib/phoenix
+    volumes:
+      - phoenix_data:/var/lib/phoenix
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; urllib.request.urlopen('http://localhost:6006/'); sys.exit(0)\" || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
 
   app:
     build: .
@@ -37,8 +45,9 @@ services:
       postgres:
         condition: service_healthy
       phoenix:
-        condition: service_started
+        condition: service_healthy
     entrypoint: ["qa_agent"]
 
 volumes:
   pgdata:
+  phoenix_data:

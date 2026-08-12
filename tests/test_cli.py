@@ -15,6 +15,17 @@ from qa_agent.models.report import ReleaseDecision, ReleaseReport
 runner = CliRunner()
 
 
+def _stub_tracing(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
+    """Подменяет setup_tracing заглушкой, чтобы тесты не ходили в Phoenix."""
+    calls = {"n": 0}
+
+    def _fake(project_name: str = "", endpoint: str | None = None) -> None:
+        calls["n"] += 1
+
+    monkeypatch.setattr("qa_agent.tracing.setup_tracing", _fake)
+    return calls
+
+
 def _sample_report(feature: str) -> ReleaseReport:
     return ReleaseReport(
         feature=feature,
@@ -39,9 +50,11 @@ def test_review_writes_reports(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
         "qa_agent.graph.review_graph.run_review",
         lambda feature, cost_tracker=None: _sample_report(feature),
     )
+    trace_calls = _stub_tracing(monkeypatch)
 
     result = runner.invoke(app, ["review", "payment-refund", "--output", str(tmp_path)])
     assert result.exit_code == 0, result.output
+    assert trace_calls["n"] == 1
     assert "Go with risks" in result.output
     assert "Метрики" in result.output
     json_file = tmp_path / "payment-refund.report.json"
@@ -62,6 +75,7 @@ def test_review_branch1_error_still_writes(
         "qa_agent.graph.review_graph.run_review",
         lambda feature, cost_tracker=None: error_report,
     )
+    _stub_tracing(monkeypatch)
 
     result = runner.invoke(app, ["review", "x", "--output", str(tmp_path), "--no-cost"])
     assert result.exit_code == 0, result.output
