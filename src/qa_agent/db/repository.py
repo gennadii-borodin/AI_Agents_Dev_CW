@@ -96,19 +96,63 @@ def upsert_test_cases(engine: Engine, items: list[TestCase]) -> int:
     return result.rowcount or len(rows)
 
 
-def upsert_rule_chunks(engine: Engine, chunks: list[RuleChunk]) -> int:
-    """Вставляет чанки правил. Возвращает число строк."""
+def upsert_rule_chunks(
+    engine: Engine,
+    chunks: list[RuleChunk],
+    embeddings: list[list[float]] | None = None,
+) -> int:
+    """Вставляет чанки правил. Возвращает число строк.
+
+    Args:
+        engine: SQLAlchemy-движок.
+        chunks: чанки стандарта.
+        embeddings: опциональные векторы (длина == len(chunks)); если заданы,
+            проставляются в колонку ``embedding``.
+    """
     if not chunks:
         return 0
+    if embeddings is not None and len(embeddings) != len(chunks):
+        raise ValueError("Число эмбеддингов не совпадает с числом чанков.")
     rows = [
         {
             "section": chunk.section,
             "source_ref": chunk.source_ref,
             "content": chunk.content,
+            "embedding": embeddings[i] if embeddings is not None else None,
         }
-        for chunk in chunks
+        for i, chunk in enumerate(chunks)
     ]
     statement = insert(qa_rule_chunks).values(rows)
+    with engine.begin() as conn:
+        result = conn.execute(statement)
+    return result.rowcount or len(rows)
+
+
+def upsert_requirement_docs(
+    engine: Engine,
+    docs: list[tuple[str, str]],
+    embeddings: list[list[float]] | None = None,
+) -> int:
+    """Вставляет документы требований для RAG. Возвращает число строк.
+
+    Args:
+        engine: SQLAlchemy-движок.
+        docs: пары (requirement_id, содержимое).
+        embeddings: опциональные векторы (длина == len(docs)).
+    """
+    if not docs:
+        return 0
+    if embeddings is not None and len(embeddings) != len(docs):
+        raise ValueError("Число эмбеддингов не совпадает с числом документов.")
+    rows = [
+        {
+            "requirement_id": req_id,
+            "content": content,
+            "embedding": embeddings[i] if embeddings is not None else None,
+        }
+        for i, (req_id, content) in enumerate(docs)
+    ]
+    statement = insert(requirement_docs).values(rows)
     with engine.begin() as conn:
         result = conn.execute(statement)
     return result.rowcount or len(rows)

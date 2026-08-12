@@ -1,1 +1,40 @@
+"""Трассировка вызовов LLM в Phoenix через OpenTelemetry.
 
+Вызов ``setup_tracing`` один раз при старте процесса регистрирует OTLP-экспортёр,
+направленный в локальный Phoenix, и подключает инструменторы LangChain/OpenAI.
+"""
+
+from langchain_openai import ChatOpenAI  # noqa: F401 — гарантирует доступность зависимости
+
+from qa_agent.config import get_settings
+
+_PROJECT_NAME = "qa-review-agent"
+_registered = False
+
+
+def setup_tracing(
+    project_name: str = _PROJECT_NAME,
+    endpoint: str | None = None,
+) -> None:
+    """Регистрирует экспортёр спанов в Phoenix (идемпотентно).
+
+    Args:
+        project_name: имя проекта в Phoenix.
+        endpoint: OTLP-эндпоинт Phoenix; по умолчанию из настроек.
+
+    Raises:
+        RuntimeError: при повторной регистрации трассировщика.
+    """
+    global _registered
+    if _registered:
+        return
+    settings = get_settings()
+    from openinference.instrumentation.langchain import LangChainInstrumentor
+    from openinference.instrumentation.openai import OpenAIInstrumentor
+    from phoenix.otel import register
+
+    target = endpoint or settings.phoenix_collector_endpoint
+    register(project_name=project_name, endpoint=target, batch=True)
+    LangChainInstrumentor().instrument()
+    OpenAIInstrumentor().instrument()
+    _registered = True
