@@ -1,7 +1,9 @@
 """Трассировка вызовов LLM в Phoenix через OpenTelemetry.
 
 Вызов ``setup_tracing`` один раз при старте процесса регистрирует OTLP-экспортёр,
-направленный в локальный Phoenix, и подключает инструменторы LangChain/OpenAI.
+направленный в локальный Phoenix, и подключает инструментор LangChain (он даёт
+спан ``ChatOpenAI`` с сообщениями и токенами). Инструментор OpenAI намеренно
+не включается: он дублирует тот же вызов отдельным спаном ``ChatCompletion``.
 """
 
 from langchain_openai import ChatOpenAI  # noqa: F401 — гарантирует доступность зависимости
@@ -30,19 +32,33 @@ def setup_tracing(
         return
     settings = get_settings()
     from openinference.instrumentation.langchain import LangChainInstrumentor
-    from openinference.instrumentation.openai import OpenAIInstrumentor
     from phoenix.otel import register
 
     target = endpoint or settings.phoenix_collector_endpoint
     target = target.rstrip("/")
     if not target.endswith("/v1/traces"):
         target = f"{target}/v1/traces"
-    register(
-        project_name=project_name,
-        endpoint=target,
-        batch=True,
-        protocol="http/protobuf",
+    from typing import cast
+
+    from phoenix.otel import TracerProvider as PhoenixTracerProvider
+
+    provider = cast(
+        PhoenixTracerProvider,
+        register(
+            project_name=project_name,
+            endpoint=target,
+            batch=True,
+            protocol="http/protobuf",
+        ),
+    )
+    from qa_agent.tracing.session import SessionSpanProcessor
+
+    # Важно: оставляем дефолтный BatchSpanProcessor (OTLP-экспортёр в Phoenix)
+    # и добавляем наш процессор поверх него. Иначе add_span_processor по
+    # умолчанию (replace_default_processor=True) выкинет экспортёр, и спаны
+    # перестанут доходить до Phoenix.
+    provider.add_span_processor(
+        SessionSpanProcessor(), replace_default_processor=False
     )
     LangChainInstrumentor().instrument()
-    OpenAIInstrumentor().instrument()
     _registered = True

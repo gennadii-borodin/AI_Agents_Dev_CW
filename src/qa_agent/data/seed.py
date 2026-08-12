@@ -24,6 +24,7 @@ from qa_agent.llm.embeddings import (
 from qa_agent.llm.router import get_embeddings
 from qa_agent.models.requirements import Requirement
 from qa_agent.models.rules import RuleChunk
+from qa_agent.tracing.spans import traced
 
 
 @dataclass(frozen=True)
@@ -37,6 +38,7 @@ class SeedResult:
     requirement_embeddings: int
 
 
+@traced("seed.seed_all")
 def seed_all(
     requirements_path: str | Path | None = None,
     test_cases_path: str | Path | None = None,
@@ -87,6 +89,7 @@ def seed_all(
     )
 
 
+@traced("seed.embed_and_store")
 def _embed_and_store(
     engine: Engine,
     chunks: list[RuleChunk],

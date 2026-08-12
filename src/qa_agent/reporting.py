@@ -10,6 +10,7 @@ from pathlib import Path
 
 from qa_agent.config import get_settings
 from qa_agent.models.report import ReleaseDecision, ReleaseReport
+from qa_agent.tracing.spans import span
 
 _DECISION_EMOJI: dict[ReleaseDecision, str] = {
     ReleaseDecision.GO: "GO",
@@ -82,25 +83,39 @@ def render_markdown(report: ReleaseReport) -> str:
 
 
 def write_report(
-    report: ReleaseReport, output_dir: str | Path | None = None
+    report: ReleaseReport,
+    output_dir: str | Path | None = None,
+    session_id: str | None = None,
 ) -> tuple[Path, Path]:
     """Пишет отчёт в JSON и Markdown; возвращает (json_path, md_path).
 
     Args:
         report: итоговый отчёт агента.
         output_dir: каталог вывода; по умолчанию ``settings.reports_dir``.
+        session_id: опциональный id сессии Phoenix; включается в имя файла
+            для привязки отчёта к соответствующему прогону в наблюдаемости.
     """
     settings = get_settings()
     base = Path(output_dir) if output_dir else settings.reports_dir
     base.mkdir(parents=True, exist_ok=True)
     slug = _slug(report.feature)
-    json_path = base / f"{slug}.report.json"
-    md_path = base / f"{slug}.report.md"
-    json_path.write_text(
-        report.model_dump_json(indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    md_path.write_text(render_markdown(report), encoding="utf-8")
+    session_part = f".{_slug(session_id)}" if session_id else ""
+    json_path = base / f"{slug}{session_part}.report.json"
+    md_path = base / f"{slug}{session_part}.report.md"
+    with span(
+        "reporting.write_report",
+        {
+            "report.feature": report.feature,
+            "report.decision": report.decision.value,
+        },
+    ) as sp:
+        json_path.write_text(
+            report.model_dump_json(indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        md_path.write_text(render_markdown(report), encoding="utf-8")
+        sp.set_attribute("report.json_bytes", json_path.stat().st_size)
+        sp.set_attribute("report.md_bytes", md_path.stat().st_size)
     return json_path, md_path
 
 

@@ -14,6 +14,8 @@ from qa_agent.tools.check_requirements_coverage import check_requirements_covera
 from qa_agent.tools.evaluate_quality_gate import evaluate_quality_gate
 from qa_agent.tools.find_duplicate_cases import find_duplicate_cases
 from qa_agent.tools.retrieve_qa_rules import retrieve_qa_rules
+from qa_agent.tools.retrieve_requirements import retrieve_requirements
+from qa_agent.tracing.spans import span
 
 # Устойчивость детерминированного слоя: retry + circuit breaker (M6).
 _resilience = ResilienceConfig(
@@ -24,6 +26,7 @@ _resilience = ResilienceConfig(
 )
 _resilient_coverage = make_resilient(check_requirements_coverage, _resilience)
 _resilient_rules = make_resilient(retrieve_qa_rules, _resilience)
+_resilient_reqs = make_resilient(retrieve_requirements, _resilience)
 _resilient_dupes = make_resilient(find_duplicate_cases, _resilience)
 _resilient_quality = make_resilient(evaluate_quality_gate, _resilience)
 
@@ -36,7 +39,8 @@ def tool_check_requirements_coverage() -> str:
     кандидатов-пробелов (kind: no_tests/negative_only/indirect_only).
     Используй для верификации «реального» покрытия требований.
     """
-    return _resilient_coverage().model_dump_json()
+    with span("tool.check_requirements_coverage", kind="TOOL"):
+        return _resilient_coverage().model_dump_json()
 
 
 @tool
@@ -51,7 +55,12 @@ def tool_retrieve_qa_rules(query: str, top_k: int = 5) -> str:
     Возвращает JSON со списком найденных чанков (section, content, score).
     При необходимости уточни query и повтори поиск.
     """
-    return _resilient_rules(query, top_k=top_k).model_dump_json()
+    with span(
+        "tool.retrieve_qa_rules",
+        kind="TOOL",
+        attributes={"tool.query": query, "tool.top_k": top_k},
+    ):
+        return _resilient_rules(query, top_k=top_k).model_dump_json()
 
 
 @tool
@@ -64,8 +73,30 @@ def tool_find_duplicate_cases(threshold: float = 0.5) -> str:
     Возвращает JSON со списком пар (case_a, case_b, similarity, reason).
     Семантическое подтверждение дублей — за твоим суждением.
     """
-    payload = _resilient_dupes(threshold=threshold)
-    return TypeAdapter(list[DuplicateCandidate]).dump_json(payload).decode("utf-8")
+    with span("tool.find_duplicate_cases", kind="TOOL", attributes={"tool.threshold": threshold}):
+        payload = _resilient_dupes(threshold=threshold)
+        return TypeAdapter(list[DuplicateCandidate]).dump_json(payload).decode("utf-8")
+
+
+@tool
+def tool_retrieve_requirements(query: str, top_k: int = 5) -> str:
+    """Ищет релевантные требования в базе знаний (RAG, pgvector).
+
+    Args:
+        query: поисковый запрос на естественном языке (например,
+            «требования про возврат платежа и отмену заказа»).
+        top_k: число возвращаемых документов требований.
+
+    Возвращает JSON со списком найденных требований
+    (requirement_id, content, score). При необходимости уточни query
+    и повтори поиск.
+    """
+    with span(
+        "tool.retrieve_requirements",
+        kind="TOOL",
+        attributes={"tool.query": query, "tool.top_k": top_k},
+    ):
+        return _resilient_reqs(query, top_k=top_k).model_dump_json()
 
 
 @tool
@@ -76,15 +107,17 @@ def tool_evaluate_quality_gate() -> str:
     (валидность id, длина title, обязательные поля, шаги с expected_result,
     запрещённые формулировки). Семантику дооценивай сам.
     """
-    return _resilient_quality().model_dump_json()
+    with span("tool.evaluate_quality_gate", kind="TOOL"):
+        return _resilient_quality().model_dump_json()
 
 
 AGENT_TOOLS = [
     tool_check_requirements_coverage,
     tool_retrieve_qa_rules,
+    tool_retrieve_requirements,
     tool_find_duplicate_cases,
     tool_evaluate_quality_gate,
 ]
 
 __all__ = ["AGENT_TOOLS", "tool_check_requirements_coverage", "tool_retrieve_qa_rules",
-           "tool_find_duplicate_cases", "tool_evaluate_quality_gate"]
+           "tool_retrieve_requirements", "tool_find_duplicate_cases", "tool_evaluate_quality_gate"]

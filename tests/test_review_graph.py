@@ -133,13 +133,14 @@ def test_create_review_graph_spec(router: ModelRouter, monkeypatch: pytest.Monke
     graph = create_review_graph("feature-x", output_dir="/tmp/out")
 
     assert graph == {"compiled": True}
-    assert captured["response_format"] is ReleaseReport
+    assert "response_format" not in captured
     assert captured["subagents"] is not None
     assert len(captured["subagents"]) == 3
     assert isinstance(captured["model"], ChatOpenAI)
     assert captured["interrupt_on"] == {"request_human_approval": True}
     tool_names = [t.name for t in captured["tools"]]
     assert "request_human_approval" in tool_names
+    assert "submit_release_report" in tool_names
     assert captured["skills"] == ["src/qa_agent/skills"]
     assert captured["memory"] == ["src/qa_agent/AGENTS.md"]
 
@@ -189,3 +190,72 @@ def test_extract_report_structured_response_dict() -> None:
     result = _extract_report({"structured_response": payload, "messages": []})
     assert result.decision is ReleaseDecision.GO
     assert result.feature == "f"
+
+
+def test_extract_report_json_text() -> None:
+    """JSON в тексте AIMessage парсится в ReleaseReport."""
+    import json
+
+    from qa_agent.graph.review_graph import _extract_report
+
+    payload = {
+        "feature": "f",
+        "decision": "Go with risks",
+        "rationale": "ok",
+        "risks": ["r1"],
+    }
+    text = json.dumps(payload, ensure_ascii=False)
+    result = _extract_report({"messages": [AIMessage(content=text)]})
+    assert result.decision is ReleaseDecision.GO_WITH_RISKS
+    assert result.feature == "f"
+    assert result.risks == ["r1"]
+
+
+def test_extract_report_json_with_fence() -> None:
+    """JSON в markdown-вставке ```json извлекается корректно."""
+    import json
+
+    from qa_agent.graph.review_graph import _extract_report
+
+    payload = {"feature": "f", "decision": "No-Go", "rationale": "blocker"}
+    text = (
+        "Вот отчёт:\n```json\n"
+        + json.dumps(payload, ensure_ascii=False)
+        + "\n```\nСпасибо."
+    )
+    result = _extract_report({"messages": [AIMessage(content=text)]})
+    assert result.decision is ReleaseDecision.NO_GO
+    assert result.rationale == "blocker"
+
+
+def test_extract_report_from_tool_call() -> None:
+    """Вызов инструмента submit_release_report парсится в ReleaseReport."""
+    from qa_agent.graph.review_graph import _extract_report
+
+    args = {
+        "feature": "f",
+        "decision": "Go with risks",
+        "rationale": "ок",
+        "risks": ["r1"],
+        "needs_human_approval": True,
+    }
+    call = {"name": "submit_release_report", "args": args, "id": "c1", "type": "tool_call"}
+    msg = AIMessage(content="", tool_calls=[call])
+    result = _extract_report({"messages": [msg]})
+    assert result.decision is ReleaseDecision.GO_WITH_RISKS
+    assert result.feature == "f"
+    assert result.risks == ["r1"]
+    assert result.needs_human_approval is True
+
+
+def test_extract_report_tool_call_priority_over_text() -> None:
+    """Tool-call имеет приоритет над текстом последнего сообщения."""
+    from qa_agent.graph.review_graph import _extract_report
+
+    args = {"feature": "f", "decision": "Go", "rationale": "ok"}
+    call2 = {"name": "submit_release_report", "args": args, "id": "c1", "type": "tool_call"}
+    tool_msg = AIMessage(content="", tool_calls=[call2])
+    text_msg = AIMessage(content="какой-то промежуточный текст")
+    result = _extract_report({"messages": [text_msg, tool_msg]})
+    assert result.decision is ReleaseDecision.GO
+    assert result.rationale == "ok"

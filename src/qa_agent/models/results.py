@@ -82,3 +82,19 @@ class RuleRetrievalResult(BaseModel):
 
     query: str
     matches: list[RuleMatch] = Field(default_factory=list)
+
+
+class RequirementMatch(BaseModel):
+    """Документ требования, найденный по RAG."""
+
+    doc_id: int
+    requirement_id: str
+    content: str
+    score: float
+
+
+class RequirementRetrievalResult(BaseModel):
+    """Результат RAG-поиска требований."""
+
+    query: str
+    matches: list[RequirementMatch] = Field(default_factory=list)

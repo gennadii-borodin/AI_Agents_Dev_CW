@@ -4,6 +4,7 @@ from typing import Protocol
 
 from qa_agent.models.requirements import Requirement
 from qa_agent.models.rules import RuleChunk
+from qa_agent.tracing.spans import span
 
 _EMBED_BATCH = 32
 
@@ -35,11 +36,19 @@ def embed_documents(client: EmbeddingsClient, texts: list[str]) -> list[list[flo
     """
     if not texts:
         raise ValueError("Список текстов для эмбеддинга пуст.")
-    vectors: list[list[float]] = []
-    for start in range(0, len(texts), _EMBED_BATCH):
-        batch = texts[start : start + _EMBED_BATCH]
-        vectors.extend(client.embed_documents(batch))
-    return vectors
+    with span(
+        "embeddings.embed_documents",
+        {"embeddings.texts": len(texts)},
+        kind="EMBEDDING",
+    ) as sp:
+        vectors: list[list[float]] = []
+        batches = 0
+        for start in range(0, len(texts), _EMBED_BATCH):
+            batch = texts[start : start + _EMBED_BATCH]
+            vectors.extend(client.embed_documents(batch))
+            batches += 1
+        sp.set_attribute("embeddings.batches", batches)
+        return vectors
 
 
 def rule_chunk_documents(chunks: list[RuleChunk]) -> list[str]:

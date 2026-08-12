@@ -43,6 +43,9 @@ def seed(
 ) -> None:
     """Загрузить входные данные и сидировать БД."""
     from qa_agent.data.seed import seed_all
+    from qa_agent.tracing import setup_tracing
+
+    setup_tracing()
 
     seed_all(
         requirements_path=requirements,
@@ -66,8 +69,13 @@ def review(
 
     setup_tracing()
     tracker = None if no_cost else CostTracker()
-    report = run_review(feature=feature, cost_tracker=tracker)
-    json_path, md_path = write_report(report, output_dir=output)
+    from qa_agent.tracing.session import session_scope
+
+    with session_scope(feature) as session_id:
+        report = run_review(feature=feature, cost_tracker=tracker)
+    json_path, md_path = write_report(
+        report, output_dir=output, session_id=session_id
+    )
 
     typer.echo(f"Решение: {report.decision.value}")
     typer.echo(f"Отчёт (JSON): {json_path}")

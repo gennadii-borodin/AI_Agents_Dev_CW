@@ -8,8 +8,10 @@ from qa_agent.db.schema import qa_rule_chunks, requirement_docs, requirements, t
 from qa_agent.models.requirements import Requirement
 from qa_agent.models.rules import RuleChunk
 from qa_agent.models.test_cases import TestCase
+from qa_agent.tracing.spans import span, traced
 
 
+@traced("db.reset_all", kind="TOOL")
 def reset_all(engine: Engine) -> None:
     """Очищает таблицы данных в порядке, соблюдающем внешние ключи."""
     tables = (test_cases, qa_rule_chunks, requirement_docs, requirements)
@@ -18,6 +20,7 @@ def reset_all(engine: Engine) -> None:
             conn.execute(table.delete())
 
 
+@traced("db.upsert_requirements", kind="TOOL")
 def upsert_requirements(engine: Engine, items: list[Requirement]) -> int:
     """Вставляет или обновляет требования. Возвращает число строк."""
     if not items:
@@ -51,6 +54,7 @@ def upsert_requirements(engine: Engine, items: list[Requirement]) -> int:
     return result.rowcount or len(rows)
 
 
+@traced("db.upsert_test_cases", kind="TOOL")
 def upsert_test_cases(engine: Engine, items: list[TestCase]) -> int:
     """Вставляет или обновляет тест-кейсы. Возвращает число строк."""
     if not items:
@@ -96,6 +100,7 @@ def upsert_test_cases(engine: Engine, items: list[TestCase]) -> int:
     return result.rowcount or len(rows)
 
 
+@traced("db.upsert_rule_chunks", kind="TOOL")
 def upsert_rule_chunks(
     engine: Engine,
     chunks: list[RuleChunk],
@@ -128,6 +133,7 @@ def upsert_rule_chunks(
     return result.rowcount or len(rows)
 
 
+@traced("db.upsert_requirement_docs", kind="TOOL")
 def upsert_requirement_docs(
     engine: Engine,
     docs: list[tuple[str, str]],
@@ -158,6 +164,7 @@ def upsert_requirement_docs(
     return result.rowcount or len(rows)
 
 
+@traced("db.count_rows", kind="TOOL")
 def count_rows(engine: Engine) -> dict[str, int]:
     """Возвращает количество строк по каждой таблице данных."""
     tables = {
@@ -173,6 +180,7 @@ def count_rows(engine: Engine) -> dict[str, int]:
         }
 
 
+@traced("db.fetch_requirements", kind="TOOL")
 def fetch_requirements(engine: Engine) -> list[Requirement]:
     """Загружает все требования из БД как pydantic-модели."""
     with engine.connect() as conn:
@@ -180,6 +188,7 @@ def fetch_requirements(engine: Engine) -> list[Requirement]:
     return [Requirement.model_validate(dict(row)) for row in rows]
 
 
+@traced("db.fetch_test_cases", kind="TOOL")
 def fetch_test_cases(engine: Engine) -> list[TestCase]:
     """Загружает все тест-кейсы из БД как pydantic-модели."""
     with engine.connect() as conn:
@@ -197,28 +206,83 @@ def fetch_rule_chunks(
     При передаче ``query_vector`` сортирует по косинусной близости (pgvector)
     и ограничивает ``top_k``; иначе возвращает все чанки без сортировки.
     """
-    if query_vector is None:
-        with engine.connect() as conn:
-            rows = conn.execute(
-                select(
-                    qa_rule_chunks.c.chunk_id,
-                    qa_rule_chunks.c.section,
-                    qa_rule_chunks.c.content,
-                )
-            ).all()
-        return [(row[0], row[1], row[2], 0.0) for row in rows]
-    distance = qa_rule_chunks.c.embedding.cosine_distance(query_vector)
-    stmt = (
-        select(
-            qa_rule_chunks.c.chunk_id,
-            qa_rule_chunks.c.section,
-            qa_rule_chunks.c.content,
-            (1 - distance).label("score"),
+    with span(
+        "db.fetch_rule_chunks",
+        {"db.has_query_vector": query_vector is not None, "db.top_k": top_k},
+        kind="TOOL",
+    ) as sp:
+        if query_vector is None:
+            with engine.connect() as conn:
+                rows = conn.execute(
+                    select(
+                        qa_rule_chunks.c.chunk_id,
+                        qa_rule_chunks.c.section,
+                        qa_rule_chunks.c.content,
+                    )
+                ).all()
+            result = [(row[0], row[1], row[2], 0.0) for row in rows]
+            sp.set_attribute("db.rows", len(result))
+            return result
+        distance = qa_rule_chunks.c.embedding.cosine_distance(query_vector)
+        stmt = (
+            select(
+                qa_rule_chunks.c.chunk_id,
+                qa_rule_chunks.c.section,
+                qa_rule_chunks.c.content,
+                (1 - distance).label("score"),
+            )
+            .where(qa_rule_chunks.c.embedding.isnot(None))
+            .order_by(distance)
+            .limit(top_k)
         )
-        .where(qa_rule_chunks.c.embedding.isnot(None))
-        .order_by(distance)
-        .limit(top_k)
-    )
-    with engine.connect() as conn:
-        rows = conn.execute(stmt).all()
-    return [(row[0], row[1], row[2], float(row[3])) for row in rows]
+        with engine.connect() as conn:
+            rows = conn.execute(stmt).all()
+        result = [(row[0], row[1], row[2], float(row[3])) for row in rows]
+        sp.set_attribute("db.rows", len(result))
+        return result
+
+
+def fetch_requirement_docs(
+    engine: Engine,
+    query_vector: list[float] | None = None,
+    top_k: int = 5,
+) -> list[tuple[int, str, str, float]]:
+    """Возвращает документы требований (doc_id, requirement_id, content, score).
+
+    При передаче ``query_vector`` сортирует по косинусной близости (pgvector)
+    и ограничивает ``top_k``; иначе возвращает все документы без сортировки.
+    """
+    with span(
+        "db.fetch_requirement_docs",
+        {"db.has_query_vector": query_vector is not None, "db.top_k": top_k},
+        kind="TOOL",
+    ) as sp:
+        if query_vector is None:
+            with engine.connect() as conn:
+                rows = conn.execute(
+                    select(
+                        requirement_docs.c.doc_id,
+                        requirement_docs.c.requirement_id,
+                        requirement_docs.c.content,
+                    )
+                ).all()
+            result = [(row[0], row[1], row[2], 0.0) for row in rows]
+            sp.set_attribute("db.rows", len(result))
+            return result
+        distance = requirement_docs.c.embedding.cosine_distance(query_vector)
+        stmt = (
+            select(
+                requirement_docs.c.doc_id,
+                requirement_docs.c.requirement_id,
+                requirement_docs.c.content,
+                (1 - distance).label("score"),
+            )
+            .where(requirement_docs.c.embedding.isnot(None))
+            .order_by(distance)
+            .limit(top_k)
+        )
+        with engine.connect() as conn:
+            rows = conn.execute(stmt).all()
+        result = [(row[0], row[1], row[2], float(row[3])) for row in rows]
+        sp.set_attribute("db.rows", len(result))
+        return result
