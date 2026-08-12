@@ -37,12 +37,15 @@ def setup_tracing(
     target = target.rstrip("/")
     if not target.endswith("/v1/traces"):
         target = f"{target}/v1/traces"
-    register(
+    provider = register(
         project_name=project_name,
         endpoint=target,
         batch=True,
         protocol="http/protobuf",
     )
+    from qa_agent.tracing.session import SessionSpanProcessor
+
+    provider.add_span_processor(SessionSpanProcessor())
     LangChainInstrumentor().instrument()
     OpenAIInstrumentor().instrument()
     _registered = True
