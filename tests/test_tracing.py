@@ -10,7 +10,7 @@ def test_setup_tracing_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: dict[str, int] = {"register": 0, "langchain": 0, "openai": 0, "processor": 0}
 
     class _Provider:
-        def add_span_processor(self, _: object) -> None:
+        def add_span_processor(self, _: object, **kwargs: object) -> None:
             calls["processor"] += 1
 
     def fake_register(**_: object) -> object:

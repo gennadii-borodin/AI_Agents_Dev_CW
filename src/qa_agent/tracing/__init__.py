@@ -37,15 +37,28 @@ def setup_tracing(
     target = target.rstrip("/")
     if not target.endswith("/v1/traces"):
         target = f"{target}/v1/traces"
-    provider = register(
-        project_name=project_name,
-        endpoint=target,
-        batch=True,
-        protocol="http/protobuf",
+    from typing import cast
+
+    from phoenix.otel import TracerProvider as PhoenixTracerProvider
+
+    provider = cast(
+        PhoenixTracerProvider,
+        register(
+            project_name=project_name,
+            endpoint=target,
+            batch=True,
+            protocol="http/protobuf",
+        ),
     )
     from qa_agent.tracing.session import SessionSpanProcessor
 
-    provider.add_span_processor(SessionSpanProcessor())
+    # Важно: оставляем дефолтный BatchSpanProcessor (OTLP-экспортёр в Phoenix)
+    # и добавляем наш процессор поверх него. Иначе add_span_processor по
+    # умолчанию (replace_default_processor=True) выкинет экспортёр, и спаны
+    # перестанут доходить до Phoenix.
+    provider.add_span_processor(
+        SessionSpanProcessor(), replace_default_processor=False
+    )
     LangChainInstrumentor().instrument()
     OpenAIInstrumentor().instrument()
     _registered = True
