@@ -3,11 +3,19 @@
 ## 1. Обзор
 
 Агентная система для комплексного QA-review фичи (кейс 21): покрытие требований,
-качество тест-дизайна и соответствие стандартам QA. Оркестрация — LangGraph,
-паттерн «супервизор + три специализированных субагента». Субагенты построены на
-DeepAgents с нативным механизмом skills: пакеты `SKILL.md` подгружаются узлом
-`[skill-loader]`, их `#!python`-блоки компилируются в инструменты function calling.
+качество тест-дизайна и соответствие стандартам QA. Собирается через
+`create_deep_agent()` (DeepAgents = харнесс поверх LangChain `create_agent()` +
+LangGraph): главный агент-супервизор + три специализированных субагента
+(декларативные спеки `subagents=[...]`, делегирование через инструмент `task`).
+Вокруг возвращаемого `CompiledStateGraph` строится тонкий wrapper-граф (валидация
+входа, QA-lead, human-gate, контроль вывода). Навыки — пакеты `SKILL.md`
+(SkillsMiddleware, progressive disclosure), это процедурное знание, а не инструменты.
 Каждый субагент работает по циклу **Reason → Act → Observe** (ReAct).
+
+**Принцип LLM-first:** приоритет отдаётся LLM-моделям — они применяются везде, где
+нет детерминированного решения. Детерминированный код — только там, где результат
+однозначно вычисляется: формат/длина/наличие полей, арифметика, SQL-матрица,
+RAG-retrieval. Метрики и скоринг — детерминированная агрегация LLM-оценок.
 
 ---
 
@@ -27,31 +35,36 @@ DeepAgents с нативным механизмом skills: пакеты `SKILL.
         ┃                                                                            ┃
         ┃  [ingest] → [validate] ──── невалидные данные → (branch 1) → fail early    ┃
         ┃       ↓                                                                     ┃
-        ┃  [supervisor.plan]   модель: senior  ── маршрутизация задач                 ┃
+        ┃  ┌─ wrapper-граф (LangGraph) ──────────────────────────────────┐            ┃
+        ┃  │  create_deep_agent(): супервизор (senior)                  │            ┃
+        ┃  │   ├─ 1) Coverage Analyst   (senior)   ── матрица REQ→TC,    │            ┃
+        ┃  │   │     weighted cov.                                        │            ┃
+        ┃  │   ├─ 2) TestDesign Analyst (senior)   ── техники дизайна,   │  (ReAct:    ┃
+        ┃  │   │     TestDesignScore                                     │  Reason/    ┃
+        ┃  │   └─ 3) Standards Analyst  (junior+RAG) ── правила           │  Act/       ┃
+        ┃  │         qa_standarts → violations                           │  Observe)   ┃
+        ┃  │   делегирование: task(subagent_type=..., description=...)   │            ┃
+        ┃  └──────────────────────────────┬──────────────────────────────┘            ┃
         ┃       ↓                                                                     ┃
-        ┃  [skill-loader]  DeepAgents skills: load_skill → инструкции + tools          ┃
-        ┃       ↓                                                                     ┃
-        ┃  [fan-out] три субагента (DeepAgents) параллельно (ReAct: Reason/Act/Observe)┃
-        ┃       ├─ 1) Coverage Analyst   (senior)   ── матрица REQ→TC, weighted cov.  ┃
-        ┃       ├─ 2) TestDesign Analyst (senior)   ── техники дизайна, TestDesignScore┃
-        ┃       └─ 3) Standards Analyst  (junior+RAG) ── правила qa_standarts → violations┃
-        ┃       ↓                                                                     ┃
-        ┃  [fan-in: aggregation] → [QA-lead: метрики, risk, рекомендация (branch 2)]  ┃
-        ┃       → No-Go / Go-with-risks ──→ human approval gate                       ┃
-        ┃       → [output validation + bounded retry] → [final report]                ┃
+        ┃  [QA-lead: метрики, risk, рекомендация (branch 2)]                          ┃
+        ┃       Go ──→ [output validation + bounded retry] → [final report]           ┃
+        ┃       No-Go / Go-with-risks ──→ human approval gate                          ┃
+        ┃       (interrupt_on → HumanInTheLoopMiddleware; resume через PostgresSaver) ┃
         ┗━━━┳━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━┛
             │              │               │                 │
    ┌────────▼───────┐ ┌────▼──────────┐ ┌───▼─────────┐ ┌────▼─────────────┐
-   │ TOOLS (function calling)                           │ MONITORING       │
-   │ static: SQL / RAG (см. §5)                         │ Arize Phoenix    │
-   │ dynamic: tools из DeepAgents skills                │ (OpenInference)  │
-   │   (`#!python`-блоки SKILL.md)                       │  трассы по узлам │
+   │ TOOLS (function calling)                             │ MONITORING       │
+   │ 4 собственных: SQL / RAG (см. §5)                    │ Arize Phoenix    │
+   │ встроенные DeepAgents: ls/read_file/… , task         │ (OpenInference)  │
+   │   (execute — только при sandbox-бэкенде)             │  трассы по узлам │
    │                                                    │  метрики/стоимость│
    └─────────────────────────────────┬──────────────────┴──────────────────┘
                                      │
         ┌────────────────────────────▼───────────────────────────────┐
-        │  SKILL REGISTRY (DeepAgents)   skills/<имя>/SKILL.md        │
-        │  name · description · version · инструкции + python-tools  │
+        │  SkillsMiddleware (DeepAgents)   skills/<имя>/SKILL.md      │
+        │  index в системный промпт (name · description · path);      │
+        │  полный текст — read_file по требованию (progressive       │
+        │  disclosure); metadata.version фиксирует версию             │
         └────────────────────────────────────────────────────────────┘
                                      │
         ┌────────────────────────────▼───────────────────────────────┐
@@ -69,22 +82,25 @@ DeepAgents с нативным механизмом skills: пакеты `SKILL.
 | Компонент | Ответственность |
 |---|---|
 | **Loader & Ingestion** | Чтение CSV/Markdown, маппинг в pydantic-модели, загрузка в Postgres + эмбеддинги в pgvector |
-| **StateGraph** | Управляемый граф: фазы выполнения, ветвления, переходы между узлами |
-| **Supervisor** | Reason: планирование подзадач; Act: делегирование субагентам; Observe: оценка результатов, решение о следующем шаге |
-| **DeepAgents skill loader** | Подгрузка `skills/<name>/SKILL.md`: инструкции в промпт, `#!python`-блоки → инструменты; фиксация `version` навыка |
-| **Coverage Analyst** | Матрица трассировки REQ→TC, weighted coverage, выявление пробелов |
-| **Test Design Analyst** | Оценка техник тест-дизайна, расчёт TestDesignScore, слабые/дублирующие тесты |
-| **Standards Analyst** | Проверка артефактов по реестру правил (RAG по `qa_standarts.md`), violations с привязкой к rule_id |
-| **QA-lead node** | Агрегация метрик, residual risk, рекомендация Go/Go-with-risks/No-Go |
+| **Wrapper-граф (LangGraph)** | Тонкий граф вокруг агента: валидация входа, QA-lead, human-gate, контроль вывода |
+| **Supervisor** | Reason: планирование подзадач; Act: делегирование субагентам через `task`; Observe: оценка результатов, решение о следующем шаге |
+| **SubAgentMiddleware** | Инструмент `task` + декларативные субагенты `subagents=[...]`: изоляция контекста, наследование tools, per-subagent model/skills/response_format |
+| **SkillsMiddleware** | Загрузка навыков один раз за сессию: индекс `SKILL.md` в системный промпт (name/description/path), progressive disclosure — чтение полного текста агентом по требованию; фиксация `metadata.version` |
+| **MemoryMiddleware** | `memory=["/memory/AGENTS.md"]`: процедурная память загружается в системный промпт при старте |
+| **HumanInTheLoopMiddleware** | `interrupt_on={"tool": ...}`: пауза графа на подтверждение человека перед вызовом (QA-lead gate); требует checkpointer (PostgresSaver) |
+| **Coverage Analyst** | Матрица трассировки REQ→TC (SQL), weighted coverage; **LLM-верификация реального покрытия** и классификация пробелов (negative-only, косвенное) |
+| **Test Design Analyst** | Оценка техник тест-дизайна, расчёт TestDesignScore: **LLM-классификация** boundary/negative, качества oracle и воспроизводимости; веса агрегируются детерминированно |
+| **Standards Analyst** | Проверка артефактов: формальные правила детерминированы, семантические (запрещённые формулировки, чувствительные данные, дух правила) — **LLM**; реестр `QARule` синтезируется из `qa_standarts.md` через LLM |
+| **QA-lead node** | Агрегация метрик (evidence), **LLM-решение** (senior) по residual risk и рекомендации Go/Go-with-risks/No-Go |
 | **Output validation** | Pydantic-валидация отчётов, повторная попытка при невалидном выводе, проверка запрещённых формулировок |
 
 ---
 
 ## 4. Цикл Reason → Act → Observe
 
-Перед циклом узел `[skill-loader]` подгружает нужные навыки (`load_skill`):
-инструкции попадают в системный промпт агента, `#!python`-блоки компилируются
-в инструменты, доступные через function calling.
+Навыки (SkillsMiddleware) загружаются один раз при старте сессии: в системный промпт
+попадает только индекс навыков; полный `SKILL.md` агент читает сам, когда задача
+затрагивает его область (progressive disclosure через `read_file(file_path=..., limit=1000)`).
 
 На уровне каждого субагента:
 1. **Reason** — модель формулирует, что нужно проверить и какой инструмент/запрос использовать;
@@ -94,27 +110,33 @@ DeepAgents с нативным механизмом skills: пакеты `SKILL.
 
 На уровне супервизора:
 - **Reason**: декомпозиция задачи на 3 специализированных анализа + оценка полноты;
-- **Act**: fan-out — параллельный запуск субагентов;
-- **Observe**: сбор результатов, расчёт метрик, ветвление по риску и решение
-  (финализировать / эскалировать человеку / повторить — ограниченно).
+- **Act**: делегирование субагентам через `task(subagent_type=..., description=...)`;
+- **Observe**: LLM-сбор и интерпретация результатов, расчёт метрик (детерминированная
+  агрегация LLM-оценок), ветвление по риску и решение (финализировать / эскалировать
+  человеку / повторить — ограниченно).
 
 ---
 
 ## 5. Инструменты (function calling)
 
-| Инструмент | Логика | Ошибки |
-|---|---|---|
-| `check_requirements_coverage` | SQL: JOIN requirements↔test_cases, weighted coverage, пробелы | нет данных → ошибка с кодом и сообщением, retry |
-| `retrieve_qa_rules` | pgvector (cosine + опц. tsvector hybrid, top_k задаёт агент) | пустой результат → вернуть пустой список + рекомендацию |
-| `find_duplicate_cases` | SQL: нормализованные названия/содержимое — кандидаты дублей | — |
-| `evaluate_quality_gate` | Детерминированные правила + LLM-проверка слабых мест | невалидный TC → строка с причиной проверки |
+Каждый инструмент = детерминированный слой (SQL/структура) + LLM-слой (суждение).
+Приоритет — LLM: детерминизм только для однозначно вычислимых шагов.
+
+| Инструмент | Детерминированный слой | LLM-слой | Ошибки |
+|---|---|---|---|
+| `check_requirements_coverage` | SQL: JOIN requirements↔test_cases, weighted coverage, кандидаты пробелов | верификация «реального» покрытия, классификация negative-only/косвенных пробелов | нет данных → ошибка с кодом и сообщением, retry |
+| `retrieve_qa_rules` | pgvector (cosine + опц. tsvector hybrid, top_k задаёт агент) | формулировка запроса и повторный поиск — агент-LLM | пустой результат → вернуть пустой список + рекомендацию |
+| `find_duplicate_cases` | SQL: кандидаты дублей по нормализованному названию/содержимому | подтверждение семантических дублей (разные формулировки одной проверки) | — |
+| `evaluate_quality_gate` | формальный чек-лист (id, длина, поля, steps с expected_result) | запрещённые/расплывчатые формулировки, чувствительные данные, «реальное» соответствие правилу | невалидный TC → строка с причиной проверки |
 
 SOP каждого инструмента описан в коде (docstring-описание для модели):
 что делает, какие аргументы, что возвращает, как интерпретировать результат.
 
-Часть инструментов поставляется динамически через DeepAgents skills: `#!python`-блоки
-из `SKILL.md` компилируются в инструменты и регистрируются при загрузке навыка.
-Статические (SQL/RAG) и skill-инструменты не дублируются: факты — в RAG, процедуры — в skills.
+Набор инструментов агента = 4 собственных (`tools=`) + встроенные DeepAgents
+(файловая система `ls/read_file/write_file/edit_file/glob/grep`, делегирование `task`;
+`execute` — только при sandbox-бэкенде). Навыки инструментами не являются: они лишь
+добавляют процедурное знание в промпт. Инструменты не дублируются с навыками:
+факты — в RAG, процедуры — в skills.
 
 ---
 
@@ -137,22 +159,30 @@ SOP каждого инструмента описан в коде (docstring-о
 ## 7. Выбор моделей (Требование 1)
 
 - **ModelRouter** — конфигурируемое сопоставление «тип задачи → модель».
+- В DeepAgents модели передаются экземплярами `langchain_openai.ChatOpenAI`
+  (`base_url="https://routerai.ru/api/v1"`); строки вида `openai:...` не используются
+  (ведут в OpenAI Responses API).
 - Junior (`openai/gpt-4o-mini`): извлечение фактов, классификация, простые проверки.
 - Senior (`openai/gpt-4o`): аналитика, скоринг, супервизор, итоговый отчёт,
   сложные суждения по покрытию.
+- Per-subagent: модель субагента переопределяется полем `model=` спека
+  (например, Standards Analyst на junior, Coverage/TestDesign — на senior).
 - Fallback: сбой junior → повтор на senior (ограниченное число попыток).
-- Embeddings: `openai/text-embedding-3-small`.
+- Embeddings: `OpenAIEmbeddings(model="openai/text-embedding-3-small", base_url=...)`.
 
 ---
 
 ## 8. Ветвления и контроль выполнения (Требование 4)
 
 - **Branch 1** (validate): невалидные/пустые входные данные → ранний выход.
-- **Branch 2** (QA-lead): по метрикам выбирается рекомендация:
+- **Branch 2** (QA-lead): **LLM-решение** (senior) — метрики как evidence, а не пороговый
+  триггер:
   - `Go` → отчёт без подтверждения человека;
-  - `Go with risks` / `No-Go` → human approval gate (передача QA-лиду).
+  - `Go with risks` / `No-Go` → human approval gate: граф ставится на паузу через
+    `interrupt_on` (HumanInTheLoopMiddleware), решение QA-лида возвращается,
+    выполнение возобновляется через checkpointer (PostgresSaver).
 - Retry графа ограничен; на узлы и инструменты наложены лимиты.
-- Узел `skill-loader` расположен между `supervisor.plan` и fan-out; при недоступном
+- Навыки SkillsMiddleware загружаются один раз при старте сессии; при недоступном
   навыке — fallback на статические инструменты и эскалация (не блокирует граф).
 
 ---
@@ -160,7 +190,8 @@ SOP каждого инструмента описан в коде (docstring-о
 ## 9. Метрики и безопасность (Требование 5)
 
 - **Метрики**: успешность (валидность отчёта), длительность каждой фазы, стоимость
-  (токены→рубли), coverage %, TestDesignScore, compliance %.
+  (токены→рубли), coverage %, TestDesignScore, compliance % — детерминированная
+  агрегация LLM-оценок (верифицированное покрытие, классификации, violations).
 - **Трассировка**: OpenInference/Phoenix покрывает каждый шаг графа и вызов инструмента.
 - **Ограничения**: retry (max 3, экспоненциальный backoff), circuit breaker на инструментах,
   бюджет токенов/стоимости, recursion limit.
@@ -179,4 +210,5 @@ services:
 ```
 
 Конфигурация через `.env`: `ROUTERAI_API_KEY`, модели (senior/junior/embed),
+`DATABASE_URL` (checkpointer/PostgresSaver), путь процедурной памяти (`AGENTS.md`),
 веса приоритетов, лимиты, пути к данным и отчётам, версии навыков (skills).
