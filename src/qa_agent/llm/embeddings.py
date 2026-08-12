@@ -15,6 +15,10 @@ class EmbeddingsClient(Protocol):
         """Возвращает вектор для каждого текста."""
         ...
 
+    def embed_query(self, text: str) -> list[float]:
+        """Возвращает вектор для одного текста-запроса."""
+        ...
+
 
 def embed_documents(client: EmbeddingsClient, texts: list[str]) -> list[list[float]]:
     """Возвращает эмбеддинги списка текстов (батчами для стабильности).

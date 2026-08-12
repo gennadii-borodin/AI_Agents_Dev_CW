@@ -19,6 +19,9 @@ class _FakeEmbeddings:
         self.calls.append(list(texts))
         return [[0.1, 0.2, 0.3] for _ in texts]
 
+    def embed_query(self, text: str) -> list[float]:
+        return [0.1, 0.2, 0.3]
+
 
 def test_rule_chunk_documents() -> None:
     """Тексты чанков содержат заголовок и содержимое."""

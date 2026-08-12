@@ -1,0 +1,189 @@
+"""Оркестрация QA-review: create_deep_agent (супервизор + 3 субагента) + граф.
+
+Ветвления:
+- branch 1 — невалидные/пустые входные данные → ранний выход с отчётом Error.
+- branch 2 — QA-lead (LLM, senior) выносит решение Go / Go with risks / No-Go;
+  для Go with risks / No-Go граф ставится на паузу через human-gate
+  (interrupt_on на request_human_approval) и возобновляется через checkpointer.
+"""
+
+from typing import Any
+
+from deepagents import create_deep_agent
+from deepagents.backends import FilesystemBackend
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage
+from langchain_core.tools import tool
+from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.errors import GraphInterrupt
+
+from qa_agent.agents import SUPERVISOR_SYSTEM_PROMPT, build_subagents
+from qa_agent.config import PROJECT_ROOT, get_settings
+from qa_agent.db.repository import fetch_requirements
+from qa_agent.db.schema import get_engine
+from qa_agent.llm.router import TaskTier, get_router
+from qa_agent.models.report import ReleaseDecision, ReleaseReport
+from qa_agent.tools.agent_tools import AGENT_TOOLS
+
+
+@tool
+def request_human_approval(reason: str) -> str:
+    """Запрашивает подтверждение человека перед финальным решением No-Go/Go with risks.
+
+    Args:
+        reason: обоснование, почему требуется подтверждение человека.
+    """
+    return f"Требуется подтверждение человека: {reason}"
+
+
+def _db_dsn() -> str | None:
+    """Возвращает DSN для checkpointer или None, если БД недоступна."""
+    try:
+        return get_settings().database_url.replace("+psycopg", "")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def create_review_graph(
+    feature: str,
+    output_dir: str | None = None,
+    model: BaseChatModel | None = None,
+    checkpointer: Any = None,
+) -> Any:
+    """Собирает deep-агента (супервизор + 3 субагента) для QA-review фичи.
+
+    Args:
+        feature: имя фичи для отчёта.
+        output_dir: каталог для отчётов (передаётся в промпт).
+        model: модель супервизора (ChatOpenAI); по умолчанию senior из ModelRouter.
+        checkpointer: LangGraph checkpointer; по умолчанию строится из БД.
+
+    Returns:
+        Скомпилированный граф (CompiledStateGraph).
+    """
+    router = get_router()
+    supervisor_model = model or router.chat_model(TaskTier.SENIOR)
+    backend = FilesystemBackend(root_dir=PROJECT_ROOT)
+    return create_deep_agent(
+        model=supervisor_model,
+        tools=[*AGENT_TOOLS, request_human_approval],
+        system_prompt=SUPERVISOR_SYSTEM_PROMPT,
+        subagents=build_subagents(),
+        skills=["src/qa_agent/skills"],
+        memory=["src/qa_agent/AGENTS.md"],
+        backend=backend,
+        interrupt_on={"request_human_approval": True},
+        response_format=ReleaseReport,
+        checkpointer=checkpointer,
+        name="qa_review_agent",
+    )
+
+
+def _extract_report(result: object) -> ReleaseReport:
+    """Извлекает ReleaseReport из вывода графа (наиболее надёжным способом)."""
+    if isinstance(result, ReleaseReport):
+        return result
+    messages = (
+        result.get("messages") if isinstance(result, dict) else None
+    )
+    if messages is None and hasattr(result, "messages"):
+        messages = result.messages
+    if not messages:
+        return ReleaseReport(decision=ReleaseDecision.ERROR, rationale="Пустой ответ агента.")
+    last = messages[-1]
+    if isinstance(last, ReleaseReport):
+        return last
+    if isinstance(last, AIMessage) and isinstance(last.content, ReleaseReport):
+        return last.content
+    text = last.content if isinstance(last, AIMessage) else str(last)
+    return ReleaseReport(decision=ReleaseDecision.ERROR, rationale=str(text)[:500])
+
+
+def _validate_inputs(feature: str) -> ReleaseReport | None:
+    """Branch 1: ранний выход при отсутствии/пустоте входных данных."""
+    try:
+        engine = get_engine()
+        requirements = fetch_requirements(engine)
+    except Exception as exc:  # noqa: BLE001
+        return ReleaseReport(
+            feature=feature,
+            decision=ReleaseDecision.ERROR,
+            rationale=f"Не удалось прочитать входные данные: {exc}",
+        )
+    if not requirements:
+        return ReleaseReport(
+            feature=feature,
+            decision=ReleaseDecision.ERROR,
+            rationale="База пуста: нет требований для анализа.",
+        )
+    return None
+
+
+def run_review(feature: str, output_dir: str | None = None) -> ReleaseReport:
+    """Запускает полный QA-review фичи и возвращает release quality report.
+
+    Branch 1 — пустые/невалидные данные → отчёт Error без вызова LLM.
+    Branch 2 — решение QA-lead; при Go with risks / No-Go граф приостанавливается
+    для подтверждения человека и возобновляется.
+
+    Args:
+        feature: имя фичи.
+        output_dir: каталог для отчётов.
+
+    Returns:
+        ReleaseReport с рекомендацией и сводками.
+    """
+    early = _validate_inputs(feature)
+    if early is not None:
+        return early
+
+    dsn = _db_dsn()
+    user_msg = (
+        f"Проведи комплексный QA-review фичи «{feature}». Используй субагентов и "
+        f"инструменты, сформируй release quality report через response_format."
+    )
+    inputs: Any = {"messages": [("user", user_msg)]}
+    config: Any = {"configurable": {"thread_id": feature}}
+
+    if dsn is None:
+        graph = create_review_graph(feature, output_dir=output_dir)
+        return _run_graph(graph, inputs, config, feature)
+
+    with PostgresSaver.from_conn_string(dsn) as saver:
+        graph = create_review_graph(feature, output_dir=output_dir, checkpointer=saver)
+        return _run_graph(graph, inputs, config, feature)
+
+
+def _run_graph(graph: Any, inputs: Any, config: Any, feature: str) -> ReleaseReport:
+    """Выполняет граф с обработкой human-gate (GraphInterrupt)."""
+    report: ReleaseReport | None = None
+    try:
+        result = graph.invoke(inputs, config)
+        report = _extract_report(result)
+    except GraphInterrupt:
+        for _ in range(3):
+            _ask_human(feature)
+            try:
+                result = graph.invoke(None, config)
+                report = _extract_report(result)
+                break
+            except GraphInterrupt:
+                continue
+        else:
+            report = ReleaseReport(
+                feature=feature,
+                decision=ReleaseDecision.NO_GO,
+                needs_human_approval=True,
+                rationale="Подтверждение человека не получено (превышен лимит попыток).",
+            )
+    return report or ReleaseReport(
+        feature=feature, decision=ReleaseDecision.ERROR, rationale="Агент не вернул отчёт."
+    )
+
+
+def _ask_human(feature: str) -> str:
+    """Запрашивает решение человека (через stdin в интерактивном режиме)."""
+    try:
+        return input(f"[human-gate] Подтвердите релизное решение по «{feature}» (да/нет): ")
+    except EOFError:
+        return "нет"

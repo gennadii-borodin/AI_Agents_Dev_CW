@@ -1,0 +1,144 @@
+"""Тесты оркестрации графа review (M5).
+
+Покрываем ветвление 1 (_validate_inputs), извлечение отчёта (_extract_report)
+и сборку графа create_review_graph — без реальных вызовов LLM и БД.
+"""
+
+from typing import Any
+
+import pytest
+from langchain_core.messages import AIMessage
+from langchain_openai import ChatOpenAI
+
+from qa_agent.config import Settings
+from qa_agent.llm.router import ModelRouter
+from qa_agent.models.report import ReleaseDecision, ReleaseReport
+
+
+@pytest.fixture
+def router(monkeypatch: pytest.MonkeyPatch) -> ModelRouter:
+    """Подменяет get_router в модуле graph на роутер с тестовым ключом."""
+    instance = ModelRouter(
+        settings=Settings(
+            routerai_api_key="test-key",
+            routerai_base_url="https://routerai.ru/api/v1",
+            model_senior="openai/gpt-4o",
+            model_junior="openai/gpt-4o-mini",
+        )
+    )
+    monkeypatch.setattr("qa_agent.graph.review_graph.get_router", lambda: instance)
+    monkeypatch.setattr("qa_agent.agents.get_router", lambda: instance)
+    return instance
+
+
+def test_extract_report_passthrough() -> None:
+    """ReleaseReport возвращается как есть."""
+    from qa_agent.graph.review_graph import _extract_report
+
+    report = ReleaseReport(decision=ReleaseDecision.GO, feature="f")
+    assert _extract_report(report) is report
+
+
+def test_extract_report_from_dict() -> None:
+    """Извлечение из dict с сообщением-ReleaseReport."""
+    from qa_agent.graph.review_graph import _extract_report
+
+    report = ReleaseReport(decision=ReleaseDecision.NO_GO, feature="f")
+    result = _extract_report({"messages": [report]})
+    assert result is report
+
+
+def test_extract_report_ai_message_text() -> None:
+    """AIMessage с текстовым содержимым трактуется как ошибка."""
+    from qa_agent.graph.review_graph import _extract_report
+
+    result = _extract_report({"messages": [AIMessage(content="промежуточный шаг")]})
+    assert result.decision is ReleaseDecision.ERROR
+
+
+def test_extract_report_empty_returns_error() -> None:
+    """Пустой вывод трактуется как ошибка."""
+    from qa_agent.graph.review_graph import _extract_report
+
+    result = _extract_report({"messages": []})
+    assert result.decision is ReleaseDecision.ERROR
+
+
+def test_extract_report_plain_text_error() -> None:
+    """Произвольный текстовый ответ сохраняется как rationale ошибки."""
+    from qa_agent.graph.review_graph import _extract_report
+
+    result = _extract_report({"messages": [AIMessage(content="непонятно")]})
+    assert result.decision is ReleaseDecision.ERROR
+    assert "непонятно" in result.rationale
+
+
+def test_validate_inputs_empty_db(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Branch 1: пустая БД → отчёт Error без вызова LLM."""
+    from qa_agent.graph.review_graph import _validate_inputs
+
+    monkeypatch.setattr(
+        "qa_agent.graph.review_graph.get_engine", lambda: object()
+    )
+    monkeypatch.setattr(
+        "qa_agent.graph.review_graph.fetch_requirements", lambda engine: []
+    )
+    report = _validate_inputs("feature-x")
+    assert report is not None
+    assert report.decision is ReleaseDecision.ERROR
+    assert "пуста" in report.rationale
+
+
+def test_validate_inputs_db_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Branch 1: ошибка чтения БД → отчёт Error."""
+    from qa_agent.graph.review_graph import _validate_inputs
+
+    def _boom(_engine: Any) -> Any:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr("qa_agent.graph.review_graph.get_engine", _boom)
+    report = _validate_inputs("feature-x")
+    assert report is not None
+    assert report.decision is ReleaseDecision.ERROR
+
+
+def test_validate_inputs_ok(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Branch 1: наличие требований → раннего выхода нет."""
+    from qa_agent.graph.review_graph import _validate_inputs
+
+    monkeypatch.setattr(
+        "qa_agent.graph.review_graph.get_engine", lambda: object()
+    )
+    monkeypatch.setattr(
+        "qa_agent.graph.review_graph.fetch_requirements",
+        lambda engine: [object()],
+    )
+    assert _validate_inputs("feature-x") is None
+
+
+def test_create_review_graph_spec(router: ModelRouter, monkeypatch: pytest.MonkeyPatch) -> None:
+    """create_review_graph собирает deep-агента с ожидаемыми параметрами."""
+    from qa_agent.graph.review_graph import create_review_graph
+
+    captured: dict[str, Any] = {}
+
+    def _fake_create(**kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs)
+        return {"compiled": True}
+
+    monkeypatch.setattr(
+        "qa_agent.graph.review_graph.create_deep_agent", _fake_create
+    )
+
+    graph = create_review_graph("feature-x", output_dir="/tmp/out")
+
+    assert graph == {"compiled": True}
+    assert captured["response_format"] is ReleaseReport
+    assert captured["subagents"] is not None
+    assert len(captured["subagents"]) == 3
+    assert isinstance(captured["model"], ChatOpenAI)
+    assert captured["interrupt_on"] == {"request_human_approval": True}
+    tool_names = [t.name for t in captured["tools"]]
+    assert "request_human_approval" in tool_names
+    assert captured["skills"] == ["src/qa_agent/skills"]
+    assert captured["memory"] == ["src/qa_agent/AGENTS.md"]
