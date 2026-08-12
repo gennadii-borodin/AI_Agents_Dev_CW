@@ -122,7 +122,6 @@ def _validate_inputs(feature: str) -> ReleaseReport | None:
 
 def run_review(
     feature: str,
-    output_dir: str | None = None,
     cost_tracker: CostTracker | None = None,
 ) -> ReleaseReport:
     """Запускает полный QA-review фичи и возвращает release quality report.
@@ -133,7 +132,6 @@ def run_review(
 
     Args:
         feature: имя фичи.
-        output_dir: каталог для отчётов.
         cost_tracker: опциональный трекер стоимости LLM-вызовов; если задан,
             к графу подключается CostTrackingCallback.
 
@@ -155,11 +153,11 @@ def run_review(
         config["callbacks"] = [CostTrackingCallback(cost_tracker)]
 
     if dsn is None:
-        graph = create_review_graph(feature, output_dir=output_dir)
+        graph = create_review_graph(feature)
         return _run_graph(graph, inputs, config, feature)
 
     with PostgresSaver.from_conn_string(dsn) as saver:
-        graph = create_review_graph(feature, output_dir=output_dir, checkpointer=saver)
+        graph = create_review_graph(feature, checkpointer=saver)
         return _run_graph(graph, inputs, config, feature)
 
 

@@ -1,0 +1,107 @@
+"""Генерация release quality report в форматах JSON и Markdown (M7).
+
+Отчёт агента (ReleaseReport) сериализуется в JSON (машиночитаемый) и в
+человекочитаемый Markdown. Имя файла строится из slug фичи; по умолчанию
+каталог — ``reports_dir`` из настроек.
+"""
+
+import re
+from pathlib import Path
+
+from qa_agent.config import get_settings
+from qa_agent.models.report import ReleaseDecision, ReleaseReport
+
+_DECISION_EMOJI: dict[ReleaseDecision, str] = {
+    ReleaseDecision.GO: "GO",
+    ReleaseDecision.GO_WITH_RISKS: "GO WITH RISKS",
+    ReleaseDecision.NO_GO: "NO-GO",
+    ReleaseDecision.ERROR: "ERROR",
+}
+
+
+def _slug(feature: str) -> str:
+    """Преобразует имя фичи в безопасное для файла (slug)."""
+    slug = re.sub(r"[^\w\-]+", "_", feature.strip().lower()).strip("_")
+    return slug or "feature"
+
+
+def render_markdown(report: ReleaseReport) -> str:
+    """Возвращает человекочитаемое Markdown-представление отчёта."""
+    decision = _DECISION_EMOJI.get(report.decision, str(report.decision))
+    lines: list[str] = []
+    lines.append(f"# QA Release Review: {report.feature}")
+    lines.append("")
+    lines.append(f"**Решение:** `{decision}`")
+    if report.needs_human_approval:
+        lines.append("")
+        lines.append("> Требуется подтверждение человека (human approval).")
+    lines.append("")
+    lines.append("## Покрытие требований")
+    lines.append("")
+    lines.append(f"- Всего требований: {report.coverage.total_requirements}")
+    lines.append(f"- Покрыто: {report.coverage.covered_requirements}")
+    lines.append(f"- Weighted coverage: {report.coverage.weighted_coverage_pct:.1f}%")
+    lines.append(f"- Critical coverage: {report.coverage.critical_coverage_pct:.1f}%")
+    if report.coverage.uncovered_or_risky:
+        lines.append("- Непокрытые/рискованные: " + ", ".join(
+            report.coverage.uncovered_or_risky
+        ))
+    lines.append("")
+    lines.append("## Качество тест-дизайна")
+    lines.append("")
+    lines.append(f"- TestDesignScore: {report.test_design.score:.1f}/100")
+    lines.append(f"- Пропущено negative-кейсов: {report.test_design.missing_negative}")
+    lines.append(f"- Пропущено boundary-кейсов: {report.test_design.missing_boundary}")
+    if report.test_design.weak_cases:
+        lines.append("- Слабые ТК: " + ", ".join(report.test_design.weak_cases))
+    lines.append("")
+    lines.append("## Соответствие стандартам QA")
+    lines.append("")
+    lines.append(f"- Compliance: {report.standards.compliance_pct:.1f}%")
+    lines.append(f"- Блокирующих нарушений: {report.standards.blocking_violations}")
+    if report.standards.violations:
+        lines.append("- Нарушения: " + ", ".join(report.standards.violations))
+    lines.append("")
+    if report.risks:
+        lines.append("## Остаточные риски")
+        lines.append("")
+        for risk in report.risks:
+            lines.append(f"- {risk}")
+        lines.append("")
+    if report.blockers:
+        lines.append("## Блокеры")
+        lines.append("")
+        for blocker in report.blockers:
+            lines.append(f"- {blocker}")
+        lines.append("")
+    lines.append("## Обоснование")
+    lines.append("")
+    lines.append(report.rationale or "—")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def write_report(
+    report: ReleaseReport, output_dir: str | Path | None = None
+) -> tuple[Path, Path]:
+    """Пишет отчёт в JSON и Markdown; возвращает (json_path, md_path).
+
+    Args:
+        report: итоговый отчёт агента.
+        output_dir: каталог вывода; по умолчанию ``settings.reports_dir``.
+    """
+    settings = get_settings()
+    base = Path(output_dir) if output_dir else settings.reports_dir
+    base.mkdir(parents=True, exist_ok=True)
+    slug = _slug(report.feature)
+    json_path = base / f"{slug}.report.json"
+    md_path = base / f"{slug}.report.md"
+    json_path.write_text(
+        report.model_dump_json(indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    md_path.write_text(render_markdown(report), encoding="utf-8")
+    return json_path, md_path
+
+
+__all__ = ["render_markdown", "write_report"]

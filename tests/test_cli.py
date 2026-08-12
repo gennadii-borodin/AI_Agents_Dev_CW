@@ -1,0 +1,69 @@
+"""Интеграционный тест CLI `qa_agent review` (M7).
+
+Проверяем полный путь CLI: команда review -> run_review -> write_report,
+без реальных вызовов LLM и БД (run_review замокан на sample-отчёт).
+"""
+
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from qa_agent.cli import app
+from qa_agent.models.report import ReleaseDecision, ReleaseReport
+
+runner = CliRunner()
+
+
+def _sample_report(feature: str) -> ReleaseReport:
+    return ReleaseReport(
+        feature=feature,
+        decision=ReleaseDecision.GO_WITH_RISKS,
+        coverage={
+            "total_requirements": 10,
+            "covered_requirements": 9,
+            "weighted_coverage_pct": 90.0,
+            "critical_coverage_pct": 100.0,
+        },
+        test_design={"score": 84.0, "missing_negative": 1, "missing_boundary": 2},
+        standards={"compliance_pct": 94.0, "blocking_violations": 0},
+        risks=["Риск регрессии"],
+        rationale="Покрытие критичных требований полное.",
+        needs_human_approval=True,
+    )
+
+
+def test_review_writes_reports(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Команда review формирует JSON и Markdown и печатает решение/метрики."""
+    monkeypatch.setattr(
+        "qa_agent.graph.review_graph.run_review",
+        lambda feature, cost_tracker=None: _sample_report(feature),
+    )
+
+    result = runner.invoke(app, ["review", "payment-refund", "--output", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert "Go with risks" in result.output
+    assert "Метрики" in result.output
+    json_file = tmp_path / "payment-refund.report.json"
+    md_file = tmp_path / "payment-refund.report.md"
+    assert json_file.exists()
+    assert md_file.exists()
+    assert "GO WITH RISKS" in md_file.read_text(encoding="utf-8")
+
+
+def test_review_branch1_error_still_writes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """При отсутствии данных (Error) отчёт всё равно пишется."""
+    error_report = ReleaseReport(
+        feature="x", decision=ReleaseDecision.ERROR, rationale="База пуста."
+    )
+    monkeypatch.setattr(
+        "qa_agent.graph.review_graph.run_review",
+        lambda feature, cost_tracker=None: error_report,
+    )
+
+    result = runner.invoke(app, ["review", "x", "--output", str(tmp_path), "--no-cost"])
+    assert result.exit_code == 0, result.output
+    assert "Error" in result.output
+    assert (tmp_path / "x.report.json").exists()

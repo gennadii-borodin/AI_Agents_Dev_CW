@@ -56,11 +56,26 @@ def seed(
 def review(
     feature: str = typer.Argument(..., help="Имя фичи для релизного отчёта"),
     output: str | None = typer.Option(None, help="Каталог для отчётов"),
+    no_cost: bool = typer.Option(False, "--no-cost", help="Не считать стоимость LLM-вызовов"),
 ) -> None:
     """Запустить полный QA-review и сформировать release quality report."""
+    from qa_agent.evaluation.metrics import CostTracker
     from qa_agent.graph.review_graph import run_review
+    from qa_agent.reporting import write_report
 
-    run_review(feature=feature, output_dir=output)
+    tracker = None if no_cost else CostTracker()
+    report = run_review(feature=feature, cost_tracker=tracker)
+    json_path, md_path = write_report(report, output_dir=output)
+
+    typer.echo(f"Решение: {report.decision.value}")
+    typer.echo(f"Отчёт (JSON): {json_path}")
+    typer.echo(f"Отчёт (MD):   {md_path}")
+    if tracker is not None:
+        cost = tracker.snapshot()
+        typer.echo(
+            f"Метрики: вызовов={cost.calls}, токенов={cost.total_tokens}, "
+            f"стоимость~${cost.cost_usd:.4f}"
+        )
 
 
 if __name__ == "__main__":
