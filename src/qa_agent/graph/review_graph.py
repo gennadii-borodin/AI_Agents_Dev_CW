@@ -7,6 +7,8 @@
   (interrupt_on на request_human_approval) и возобновляется через checkpointer.
 """
 
+import json
+import re
 from typing import Any
 
 from deepagents import (
@@ -85,7 +87,6 @@ def create_review_graph(
         memory=["src/qa_agent/AGENTS.md"],
         backend=backend,
         interrupt_on={"request_human_approval": True},
-        response_format=ReleaseReport,
         checkpointer=checkpointer,
         name="qa_review_agent",
     )
@@ -152,7 +153,11 @@ def run_review(
     dsn = _db_dsn()
     user_msg = (
         f"Проведи комплексный QA-review фичи «{feature}». Используй субагентов и "
-        f"инструменты, сформируй release quality report через response_format."
+        f"инструменты. В финальном ответе верни release quality report СТРОГО в виде "
+        f"JSON-объекта (без лишнего текста до и после), соответствующего схеме "
+        f"ReleaseReport: {{feature, decision (Go|Go with risks|No-Go|Error), "
+        f"coverage, test_design, standards, risks, blockers, rationale, "
+        f"needs_human_approval}}."
     )
     inputs: Any = {"messages": [("user", user_msg)]}
     config: Any = {"configurable": {"thread_id": feature}}
@@ -236,6 +241,29 @@ def _run_graph(graph: Any, inputs: Any, config: Any, feature: str) -> ReleaseRep
     )
 
 
+def _parse_report_json(text: str) -> dict[str, Any] | None:
+    """Извлекает JSON-объект ReleaseReport из произвольного текста LLM.
+
+    Учитывает markdown-вставки ```json ... ``` и обрамляющий текст.
+    """
+    if not text:
+        return None
+    candidate = text.strip()
+    fence = re.search(r"```(?:json)?\s*(.*?)```", candidate, re.DOTALL)
+    if fence:
+        candidate = fence.group(1).strip()
+    start = candidate.find("{")
+    end = candidate.rfind("}")
+    if start == -1 or end == -1 or end < start:
+        return None
+    candidate = candidate[start : end + 1]
+    try:
+        parsed = json.loads(candidate)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 @traced("qa_review.extract_report")
 def _extract_report(result: object) -> ReleaseReport:
     """Извлекает ReleaseReport из вывода графа (наиболее надёжным способом)."""
@@ -261,8 +289,29 @@ def _extract_report(result: object) -> ReleaseReport:
     coerced = _coerce_report(last)
     if coerced is not None:
         return coerced
-    text = last.content if isinstance(last, AIMessage) else str(last)
+    text = _ai_text(last)
+    parsed = _parse_report_json(text)
+    if parsed is not None:
+        coerced = _coerce_report(parsed)
+        if coerced is not None:
+            return coerced
     return ReleaseReport(decision=ReleaseDecision.ERROR, rationale=str(text)[:500])
+
+
+def _ai_text(message: object) -> str:
+    """Извлекает текст из содержимого сообщения (строка или список блоков)."""
+    content = message.content if isinstance(message, AIMessage) else message
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and block.get("type") == "text":
+                parts.append(str(block.get("text", "")))
+        return "\n".join(parts)
+    return str(content)
 
 
 @traced("qa_review.human_gate")

@@ -133,7 +133,7 @@ def test_create_review_graph_spec(router: ModelRouter, monkeypatch: pytest.Monke
     graph = create_review_graph("feature-x", output_dir="/tmp/out")
 
     assert graph == {"compiled": True}
-    assert captured["response_format"] is ReleaseReport
+    assert "response_format" not in captured
     assert captured["subagents"] is not None
     assert len(captured["subagents"]) == 3
     assert isinstance(captured["model"], ChatOpenAI)
@@ -189,3 +189,39 @@ def test_extract_report_structured_response_dict() -> None:
     result = _extract_report({"structured_response": payload, "messages": []})
     assert result.decision is ReleaseDecision.GO
     assert result.feature == "f"
+
+
+def test_extract_report_json_text() -> None:
+    """JSON в тексте AIMessage парсится в ReleaseReport."""
+    import json
+
+    from qa_agent.graph.review_graph import _extract_report
+
+    payload = {
+        "feature": "f",
+        "decision": "Go with risks",
+        "rationale": "ok",
+        "risks": ["r1"],
+    }
+    text = json.dumps(payload, ensure_ascii=False)
+    result = _extract_report({"messages": [AIMessage(content=text)]})
+    assert result.decision is ReleaseDecision.GO_WITH_RISKS
+    assert result.feature == "f"
+    assert result.risks == ["r1"]
+
+
+def test_extract_report_json_with_fence() -> None:
+    """JSON в markdown-вставке ```json извлекается корректно."""
+    import json
+
+    from qa_agent.graph.review_graph import _extract_report
+
+    payload = {"feature": "f", "decision": "No-Go", "rationale": "blocker"}
+    text = (
+        "Вот отчёт:\n```json\n"
+        + json.dumps(payload, ensure_ascii=False)
+        + "\n```\nСпасибо."
+    )
+    result = _extract_report({"messages": [AIMessage(content=text)]})
+    assert result.decision is ReleaseDecision.NO_GO
+    assert result.rationale == "blocker"
