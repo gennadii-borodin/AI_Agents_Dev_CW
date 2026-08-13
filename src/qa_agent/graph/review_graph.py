@@ -131,6 +131,30 @@ def _compute_test_design_summary() -> TestDesignSummary | None:
     )
 
 
+def _is_default_llm_report(report: ReleaseReport | None) -> bool:
+    """True, если LLM вернул пустой/дефолтный отчёт (без реального содержания).
+
+    Такое происходит, когда супервизор вызывает ``submit_release_report`` с
+    пустыми аргументами: pydantic заполняет поля значениями по умолчанию
+    (``decision=ERROR``, ``rationale=""``). Такой отчёт не несёт данных и
+    должен трактоваться как «нет данных от агента», а не как осмысленное
+    решение — иначе итоговый отчёт выглядит «пустым».
+    """
+    if report is None:
+        return True
+    if report.decision is not ReleaseDecision.ERROR:
+        return False
+    if report.rationale and report.rationale.strip():
+        return False
+    if report.risks or report.blockers:
+        return False
+    if report.standards and (
+        report.standards.violations or report.standards.compliance_pct
+    ):
+        return False
+    return True
+
+
 def _assemble_release_report(
     feature: str,
     llm_report: ReleaseReport | None,
@@ -694,7 +718,7 @@ def _run_graph(
                     # выводы субагентов во вложенную схему ReleaseReport.
                     llm_provided = (
                         report is not None
-                        and getattr(report, "rationale", "") != EMPTY_REPORT_RATIONALE
+                        and not _is_default_llm_report(report)
                     )
                     report = _assemble_release_report(feature, report, llm_provided)
                     subagent_outputs.update(

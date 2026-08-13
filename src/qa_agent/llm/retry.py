@@ -29,7 +29,7 @@ from typing import Any
 
 import httpx
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.outputs import ChatResult
+from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import Runnable
 from openai import (
     APIConnectionError,
@@ -220,13 +220,62 @@ class RetryingChatModel(BaseChatModel):
 
     @property
     def _llm_type(self) -> str:
-        return "retrying-chat-model"
+        # Delegate to the wrapped model so deepagents/ProviderProfile can
+        # recognise the real backend (e.g. "openai-chat-model") instead of a
+        # custom type that no harness profile matches.
+        return getattr(self._inner, "_llm_type", "retrying-chat-model")
+
+    @property
+    def model_name(self) -> str | None:
+        # Expose the wrapped model name so provider/identifier resolution
+        # (deepagents `_models.get_model_identifier`) reports the real model.
+        return getattr(self._inner, "model_name", None) or getattr(
+            self._inner, "model", None
+        )
+
+    def _get_ls_params(self, **kwargs: Any) -> dict[str, Any]:
+        # Delegate to the wrapped model so the resolved provider (e.g. "openai")
+        # is reported correctly. This lets registered harness/provider profiles
+        # match and avoids the "No harness profile matched" fallback.
+        delegate = getattr(self._inner, "_get_ls_params", None)
+        if callable(delegate):
+            return delegate(**kwargs)
+        return super()._get_ls_params(**kwargs)
 
     def _models(self) -> list[BaseChatModel]:
         models = [self._inner]
         if self._fallback is not None:
             models.append(self._fallback)
         return models
+
+    @staticmethod
+    def _inner_invoke(
+        model: BaseChatModel,
+        messages: Any,
+        stop: list[str] | None,
+        run_manager: Any,
+        kwargs: dict[str, Any],
+    ) -> ChatResult:
+        """Invoke the wrapped model through its own ``invoke``.
+
+        Delegating to ``invoke`` (instead of calling ``_generate`` directly with
+        a foreign/``None`` run manager) is required so the underlying provider
+        parses ``tool_calls`` correctly. Passing ``run_manager=None`` to e.g.
+        ``ChatOpenAI._generate`` silently drops tool calls, which breaks
+        agentic tool use (subagent dispatch, structured tool output). Callbacks
+        from the outer run manager are forwarded via ``config`` so cost tracking
+        and tracing still fire.
+        """
+        config: dict[str, Any] = {}
+        if run_manager is not None:
+            handlers = getattr(run_manager, "handlers", None)
+            if handlers:
+                config["callbacks"] = list(handlers)
+        invoke_kwargs = dict(kwargs)
+        if stop is not None:
+            invoke_kwargs["stop"] = stop
+        msg = model.invoke(messages, config=config or None, **invoke_kwargs)
+        return ChatResult(generations=[ChatGeneration(message=msg)])
 
     def _generate(
         self,
@@ -238,7 +287,7 @@ class RetryingChatModel(BaseChatModel):
         cfg = self._retry_config
         return _retry_core(
             self._models(),
-            lambda m: m._generate(messages, stop=stop, run_manager=run_manager, **kwargs),
+            lambda m: self._inner_invoke(m, messages, stop, run_manager, kwargs),
             cfg,
         )
 
@@ -250,13 +299,22 @@ class RetryingChatModel(BaseChatModel):
         **kwargs: Any,
     ) -> ChatResult:
         cfg = self._retry_config
-        return await _retry_core_async(
-            self._models(),
-            lambda m: m._agenerate(
-                messages, stop=stop, run_manager=run_manager, **kwargs
-            ),
-            cfg,
-        )
+
+        async def _attempt(model: BaseChatModel) -> ChatResult:
+            config: dict[str, Any] = {}
+            if run_manager is not None:
+                handlers = getattr(run_manager, "handlers", None)
+                if handlers:
+                    config["callbacks"] = list(handlers)
+            invoke_kwargs = dict(kwargs)
+            if stop is not None:
+                invoke_kwargs["stop"] = stop
+            msg = await model.ainvoke(
+                messages, config=config or None, **invoke_kwargs
+            )
+            return ChatResult(generations=[ChatGeneration(message=msg)])
+
+        return await _retry_core_async(self._models(), _attempt, cfg)
 
     def _stream(
         self,
@@ -266,6 +324,14 @@ class RetryingChatModel(BaseChatModel):
         **kwargs: Any,
     ):  # type: ignore[override]
         cfg = self._retry_config
+        config: dict[str, Any] = {}
+        if run_manager is not None:
+            handlers = getattr(run_manager, "handlers", None)
+            if handlers:
+                config["callbacks"] = list(handlers)
+        invoke_kwargs = dict(kwargs)
+        if stop is not None:
+            invoke_kwargs["stop"] = stop
         models = self._models()
         last_error: Exception | None = None
         total_attempt = 0
@@ -276,8 +342,10 @@ class RetryingChatModel(BaseChatModel):
                 attempt += 1
                 total_attempt += 1
                 try:
-                    gen = model._stream(
-                        messages, stop=stop, run_manager=run_manager, **kwargs
+                    # Delegate to ``stream`` (not ``_stream``) so the provider
+                    # parses tool calls / usage with a proper run manager.
+                    gen = model.stream(
+                        messages, config=config or None, **invoke_kwargs
                     )
                     first = next(gen)
                     yield first
