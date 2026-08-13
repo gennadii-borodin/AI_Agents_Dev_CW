@@ -269,7 +269,7 @@ def threads_list() -> None:
             typer.echo("Checkpointer недоступен (БД офлайн или не настроена).", err=True)
             raise typer.Exit(code=1)
         threads: dict[str, _ThreadInfo] = {}
-        for t in saver.list():
+        for t in saver.list(None):
             tid = t.config["configurable"]["thread_id"]
             ts = t.checkpoint.get("ts")
             info = threads.setdefault(tid, _ThreadInfo())
