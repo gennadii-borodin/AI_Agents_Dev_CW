@@ -59,6 +59,12 @@ class Settings(BaseSettings):
     token_budget: int = 500_000
     recursion_limit: int = 50
 
+    # Саммаризация истории (SummarizationMiddleware, P3):
+    # trigger — порог токенов контекста для запуска саммаризации;
+    # keep — сколько последних сообщений оставлять после саммаризации.
+    summarization_trigger_tokens: int = 100_000
+    summarization_keep_messages: int = 20
+
     @property
     def weights_by_priority(self) -> dict[str, int]:
         """Словарь приоритет → вес для weighted coverage."""

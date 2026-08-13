@@ -158,11 +158,12 @@ def create_review_graph(
     backend = FilesystemBackend(root_dir=PROJECT_ROOT / "plan")
     # P3: саммаризация истории при росте контекста, чтобы prompt-токены
     # не росли монотонно на каждом шаге (главная причина TokenBudgetExceeded).
+    settings = get_settings()
     summarizer = SummarizationMiddleware(
         model=router.chat_model(TaskTier.JUNIOR),
         backend=backend,
-        trigger=("tokens", 100_000),
-        keep=("messages", 20),
+        trigger=("tokens", settings.summarization_trigger_tokens),
+        keep=("messages", settings.summarization_keep_messages),
     )
     return create_deep_agent(
         model=supervisor_model,
