@@ -119,4 +119,41 @@ def write_report(
     return json_path, md_path
 
 
-__all__ = ["render_markdown", "write_report"]
+def write_subagent_reports(
+    feature: str,
+    session_id: str | None,
+    outputs: dict[str, str],
+    output_dir: str | Path | None = None,
+) -> list[Path]:
+    """Сохраняет детальные выводы субагентов в отдельные Markdown-файлы.
+
+    Для каждого субагента (ключ ``outputs`` — имя субагента) пишется файл
+    ``<slug>.<session>.<subagent>.report.md`` в каталог отчётов. Возвращает
+    список записанных путей (пустой, если ``outputs`` пуст).
+
+    Args:
+        feature: имя фичи (для slug в имени файла).
+        session_id: id сессии Phoenix; включается в имя файла.
+        outputs: словарь {имя_субагента: текстовый вывод}.
+        output_dir: каталог вывода; по умолчанию ``settings.reports_dir``.
+    """
+    if not outputs:
+        return []
+    settings = get_settings()
+    base = Path(output_dir) if output_dir else settings.reports_dir
+    base.mkdir(parents=True, exist_ok=True)
+    slug = _slug(feature)
+    session_part = f".{_slug(session_id)}" if session_id else ""
+    written: list[Path] = []
+    with span("reporting.write_subagent_reports", {"feature": feature}):
+        for name, text in outputs.items():
+            path = base / f"{slug}{session_part}.{_slug(name)}.report.md"
+            path.write_text(
+                f"# Детальный отчёт субагента: {name}\n\n{text}\n",
+                encoding="utf-8",
+            )
+            written.append(path)
+    return written
+
+
+__all__ = ["render_markdown", "write_report", "write_subagent_reports"]

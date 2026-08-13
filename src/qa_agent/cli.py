@@ -86,7 +86,7 @@ def review(
     """Запустить полный QA-review и сформировать release quality report."""
     from qa_agent.evaluation.metrics import CostTracker
     from qa_agent.graph.review_graph import run_review
-    from qa_agent.reporting import write_report
+    from qa_agent.reporting import write_report, write_subagent_reports
     from qa_agent.tracing import setup_tracing
     from qa_agent.tracing.session import session_scope
 
@@ -96,21 +96,28 @@ def review(
 
     thread_id = f"{feature}:{uuid.uuid4().hex[:8]}"
     tracker = None if no_cost else CostTracker()
+    subagent_outputs: dict[str, str] = {}
     with session_scope(thread_id) as session_id:
         report = run_review(
             feature=feature,
             cost_tracker=tracker,
             thread_id=thread_id,
             human_decision=human_decision,
+            subagent_outputs=subagent_outputs,
         )
     json_path, md_path = write_report(
         report, output_dir=output, session_id=session_id
+    )
+    subagent_paths = write_subagent_reports(
+        feature, session_id, subagent_outputs, output_dir=output
     )
 
     typer.echo(f"thread_id прогона: {thread_id}")
     typer.echo(f"Решение: {report.decision.value}")
     typer.echo(f"Отчёт (JSON): {json_path}")
     typer.echo(f"Отчёт (MD):   {md_path}")
+    for sub_path in subagent_paths:
+        typer.echo(f"Отчёт субагента: {sub_path}")
     if tracker is not None:
         cost = tracker.snapshot()
         typer.echo(
@@ -147,7 +154,7 @@ def resume(
     """Продолжить прерванный прогон из чекпоинта (human-gate) по thread_id."""
     from qa_agent.evaluation.metrics import CostTracker
     from qa_agent.graph.review_graph import run_review
-    from qa_agent.reporting import write_report
+    from qa_agent.reporting import write_report, write_subagent_reports
     from qa_agent.tracing import setup_tracing
     from qa_agent.tracing.session import session_scope
 
@@ -157,6 +164,7 @@ def resume(
     _preflight_db(init_db=init_db, yes=yes, no_input=no_input)
 
     tracker = None if no_cost else CostTracker()
+    subagent_outputs: dict[str, str] = {}
     with session_scope(thread_id) as session_id:
         report = run_review(
             feature=feature,
@@ -164,15 +172,21 @@ def resume(
             thread_id=thread_id,
             resume=True,
             human_decision=human_decision,
+            subagent_outputs=subagent_outputs,
         )
     json_path, md_path = write_report(
         report, output_dir=output, session_id=session_id
+    )
+    subagent_paths = write_subagent_reports(
+        feature, session_id, subagent_outputs, output_dir=output
     )
 
     typer.echo(f"Продолжение прогона thread_id={thread_id}")
     typer.echo(f"Решение: {report.decision.value}")
     typer.echo(f"Отчёт (JSON): {json_path}")
     typer.echo(f"Отчёт (MD):   {md_path}")
+    for sub_path in subagent_paths:
+        typer.echo(f"Отчёт субагента: {sub_path}")
     if tracker is not None:
         cost = tracker.snapshot()
         typer.echo(

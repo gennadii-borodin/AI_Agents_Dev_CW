@@ -44,8 +44,16 @@ from qa_agent.evaluation.metrics import (
     TokenBudgetExceeded,
 )
 from qa_agent.llm.router import TaskTier, get_router
-from qa_agent.models.report import ReleaseDecision, ReleaseReport
+from qa_agent.models.report import (
+    CoverageSummary,
+    ReleaseDecision,
+    ReleaseReport,
+    StandardsSummary,
+    TestDesignSummary,
+)
 from qa_agent.tools.agent_tools import AGENT_TOOLS
+from qa_agent.tools.check_requirements_coverage import check_requirements_coverage
+from qa_agent.tools.evaluate_quality_gate import evaluate_quality_gate
 from qa_agent.tracing.spans import span, traced
 
 logger = logging.getLogger(__name__)
@@ -82,6 +90,113 @@ submit_release_report = StructuredTool.from_function(
     args_schema=ReleaseReport,
     func=_submit_release_report,
 )
+
+
+# Рационализация fallback-отчёта об ошибке «пустой ответ агента». Используется,
+# чтобы отличить реально извлечённый отчёт от сгенерированного драйвером заглушки.
+EMPTY_REPORT_RATIONALE = "Пустой ответ агента."
+
+# Имена субагентов — для захвата их детальных выводов из потока сообщений графа.
+SUBAGENT_NAMES = [s["name"] for s in build_subagents()]
+
+
+def _compute_coverage_summary() -> CoverageSummary | None:
+    """Детерминированное заполнение coverage из инструмента покрытия (без LLM)."""
+    try:
+        result = check_requirements_coverage()
+    except Exception:  # noqa: BLE001 — БД недоступна/пуста: оставляем None
+        return None
+    return CoverageSummary(
+        total_requirements=result.total_requirements,
+        covered_requirements=result.covered_requirements,
+        weighted_coverage_pct=result.weighted_coverage_pct,
+        critical_coverage_pct=result.critical_coverage_pct,
+        uncovered_or_risky=[f"{g.requirement_id}: {g.kind}" for g in result.gaps],
+    )
+
+
+def _compute_test_design_summary() -> TestDesignSummary | None:
+    """Детерминированное заполнение test_design из quality-gate (без LLM)."""
+    try:
+        result = evaluate_quality_gate()
+    except Exception:  # noqa: BLE001
+        return None
+    score = round(result.passed / result.evaluated * 100, 1) if result.evaluated else 0.0
+    return TestDesignSummary(
+        score=score,
+        missing_negative=0,
+        missing_boundary=0,
+        weak_cases=[c.test_case_id for c in result.checks],
+    )
+
+
+def _assemble_release_report(
+    feature: str,
+    llm_report: ReleaseReport | None,
+    llm_provided: bool,
+) -> ReleaseReport:
+    """Собирает итоговый отчёт: числовые поля — детерминированно, качественные — от LLM.
+
+    Супервизор ненадёжно транскрибирует выводы субагентов во вложенную схему
+    ReleaseReport, поэтому coverage/test_design вычисляются напрямую из
+    детерминированных инструментов. Качественная часть (decision/risks/rationale)
+    берётся из отчёта LLM, если он реально вернул его; иначе выводится
+    провизиональное решение по детерминированным метрикам.
+    """
+    coverage = _compute_coverage_summary()
+    test_design = _compute_test_design_summary()
+    base = llm_report if llm_provided else None
+
+    cov_final = coverage or (base.coverage if base else CoverageSummary())
+    td_final = test_design or (base.test_design if base else TestDesignSummary())
+
+    if base is not None and base.decision is not ReleaseDecision.ERROR:
+        decision = base.decision
+        rationale = base.rationale
+        risks = base.risks
+        blockers = base.blockers
+        needs = base.needs_human_approval
+        standards = base.standards
+    else:
+        # LLM не вернул реального отчёта (пустой ответ / сбой агента) —
+        # сохраняем ERROR, не подменяя провизиональным решением, чтобы
+        # не скрывать реальный сбой супервизора.
+        decision = ReleaseDecision.ERROR
+        rationale = (base.rationale if base else EMPTY_REPORT_RATIONALE)
+        risks = []
+        blockers = []
+        needs = True
+        standards = StandardsSummary()
+
+    feature_out = feature or (base.feature if base else "")
+    return ReleaseReport(
+        feature=feature_out,
+        decision=decision,
+        coverage=cov_final,
+        test_design=td_final,
+        standards=standards,
+        risks=risks,
+        blockers=blockers,
+        rationale=rationale,
+        needs_human_approval=needs,
+    )
+
+
+def _collect_subagent_outputs(messages: list[Any], names: list[str]) -> dict[str, str]:
+    """Извлекает финальные текстовые выводы субагентов из потока сообщений графа.
+
+    Субагенты (coverage_analyst/test_design_analyst/standards_analyst) помечают
+    свои сообщения полем ``name``; берём последнее непустое сообщение каждого.
+    """
+    outputs: dict[str, str] = {}
+    for message in reversed(messages):
+        name = getattr(message, "name", None)
+        if name in names and name not in outputs:
+            content = getattr(message, "content", None)
+            text = _ai_text(message) if isinstance(content, (str, list)) else ""
+            if text.strip():
+                outputs[name] = text
+    return outputs
 
 
 def _db_dsn() -> str | None:
@@ -251,6 +366,7 @@ def run_review(
     thread_id: str | None = None,
     resume: bool = False,
     human_decision: str | None = None,
+    subagent_outputs: dict[str, str] | None = None,
 ) -> ReleaseReport:
     """Запускает полный QA-review фичи и возвращает release quality report.
 
@@ -293,18 +409,33 @@ def run_review(
     if cost_tracker is not None:
         config["callbacks"] = [CostTrackingCallback(cost_tracker)]
 
-    if dsn is None:
-        graph = create_review_graph(feature)
-        return _run_graph(
-            graph,
+    def _execute(checkpointer_available: bool, saver: Any = None) -> ReleaseReport:
+        """Строит граф (с опц. checkpointer) и запускает прогон.
+
+        Заполняет ``subagent_outputs`` детальными выводами субагентов, если
+        передан внешний dict (out-параметр для CLI).
+        """
+        built = (
+            create_review_graph(feature, checkpointer=saver)
+            if saver is not None
+            else create_review_graph(feature)
+        )
+        report, subs = _run_graph(
+            built,
             inputs,
             config,
             feature,
             cost_tracker=cost_tracker,
-            checkpointer_available=False,
+            checkpointer_available=checkpointer_available,
             resume=resume,
             human_decision=human_decision,
         )
+        if subagent_outputs is not None:
+            subagent_outputs.update(subs)
+        return report
+
+    if dsn is None:
+        return _execute(checkpointer_available=False)
 
     from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
     from psycopg import Connection
@@ -322,33 +453,13 @@ def run_review(
         ) as conn:
             saver = PostgresSaver(conn, serde=serde)
             saver.setup()
-            graph = create_review_graph(feature, checkpointer=saver)
-            return _run_graph(
-                graph,
-                inputs,
-                config,
-                feature,
-                cost_tracker=cost_tracker,
-                checkpointer_available=True,
-                resume=resume,
-                human_decision=human_decision,
-            )
+            return _execute(checkpointer_available=True, saver=saver)
     except Exception:  # noqa: BLE001 — БД недоступна: фолбэк на in-memory
         logger.warning(
             "Checkpointer (Postgres) недоступен, прогон без сохранения состояния; "
             "human-gate не сможет возобновиться между процессами."
         )
-        graph = create_review_graph(feature)
-        return _run_graph(
-            graph,
-            inputs,
-            config,
-            feature,
-            cost_tracker=cost_tracker,
-            checkpointer_available=False,
-            resume=resume,
-            human_decision=human_decision,
-        )
+        return _execute(checkpointer_available=False)
 
 
 def _token_budget_error(feature: str, tracker: Any) -> ReleaseReport:
@@ -452,13 +563,13 @@ def _run_graph(
     """
     report: ReleaseReport | None = None
     messages: list[Any] = []
+    any_msgs: list[Any] = []
 
     def _exceeded() -> bool:
         return cost_tracker is not None and cost_tracker.is_exceeded()
 
     def _stream(state_inputs: Any) -> list[Any]:
         root: list[Any] = []
-        any_msgs: list[Any] = []
         for chunk in graph.stream(state_inputs, config, subgraphs=True):
             _collect_stream_messages(chunk, root, any_msgs)
             if _exceeded():
@@ -470,11 +581,12 @@ def _run_graph(
                 raise TokenBudgetExceeded("Превышен бюджет токенов прогона.")
         return root or any_msgs
 
+    subagent_outputs: dict[str, str] = {}
     with span("qa_review.run_graph", {"qa_review.feature": feature}) as sp:
         if _exceeded():
             report = _token_budget_error(feature, cost_tracker)
             _set_run_attributes(sp, report, feature)
-            return report
+            return report, subagent_outputs
         try:
             try:
                 messages = _stream(None if resume else inputs)
@@ -490,7 +602,7 @@ def _run_graph(
                         ),
                     )
                     _set_run_attributes(sp, report, feature)
-                    return report
+                    return report, subagent_outputs
                 attempts = 0
                 for _ in range(3):
                     attempts += 1
@@ -511,7 +623,7 @@ def _run_graph(
                     )
                     sp.set_attribute("qa_review.human_attempts", attempts)
                     _set_run_attributes(sp, report, feature)
-                    return report
+                    return report, subagent_outputs
             # Успешное завершение (после старта или после human-gate).
             if _exceeded():
                 report = _token_budget_error(feature, cost_tracker)
@@ -519,6 +631,18 @@ def _run_graph(
                 report = _extract_report({"messages": messages})
                 if _exceeded():
                     report = _token_budget_error(feature, cost_tracker)
+                else:
+                    # Детерминированная сборка числовых полей из инструментов
+                    # (coverage/test_design): супервизор ненадёжно транскрибирует
+                    # выводы субагентов во вложенную схему ReleaseReport.
+                    llm_provided = (
+                        report is not None
+                        and getattr(report, "rationale", "") != EMPTY_REPORT_RATIONALE
+                    )
+                    report = _assemble_release_report(feature, report, llm_provided)
+                    subagent_outputs.update(
+                        _collect_subagent_outputs(any_msgs, SUBAGENT_NAMES)
+                    )
         except TokenBudgetExceeded:
             report = _token_budget_error(feature, cost_tracker)
         except GraphRecursionError:
@@ -532,7 +656,7 @@ def _run_graph(
         _set_run_attributes(sp, report, feature)
     return report or ReleaseReport(
         feature=feature, decision=ReleaseDecision.ERROR, rationale="Агент не вернул отчёт."
-    )
+    ), subagent_outputs
 
 
 def _parse_report_json(text: str) -> dict[str, Any] | None:
