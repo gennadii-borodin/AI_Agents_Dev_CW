@@ -47,6 +47,9 @@ qa_agent review online-store  # QA-review фичи -> reports/
 | `ROUTERAI_API_KEY` | ключ RouterAI |
 | `ROUTERAI_BASE_URL` | `https://routerai.ru/api/v1` |
 | `DATABASE_URL` | `postgresql+psycopg://...` |
+| `MODEL_SENIOR` | модель супервизора/аналитики (по умолчанию `openai/gpt-4o`) |
+| `MODEL_JUNIOR` | модель извлечения/классификации (по умолчанию `openai/gpt-4o-mini`) |
+| `MODEL_EMBEDDING` | модель эмбеддингов (по умолчанию `openai/text-embedding-3-small`) |
 
 ## Команды CLI
 
@@ -85,7 +88,7 @@ src/qa_agent/
   db/          pgvector-схема, репозиторий, PostgresSaver
   llm/         RouterAI-клиент и ModelRouter (junior/senior/embedding)
   tracing/     Phoenix / OpenInference трейсинг
-  tools/       4 инструмента (coverage, RAG-rules, duplicates, quality-gate) + LLM-обёртки
+  tools/       5 инструментов (coverage, RAG-rules, RAG-requirements, duplicates, quality-gate) + LLM-обёртки
   agents/      спеки субагентов и системный промпт супервизора
   skills/      DeepAgents skills (coverage-analysis, test-design, standards-compliance, release-decision)
   graph/       create_review_graph + run_review (supervisor + 3 субагента + human-gate)
@@ -97,7 +100,7 @@ src/qa_agent/
 Ветвления `run_review`:
 - **branch 1** — пустые/невалидные входные данные → ранний выход с отчётом `Error`
   без вызова LLM.
-- **branch 2** — QA-lead (LLM, senior) выносит решение; для `Go with risks` / `No-Go`
+- **branch 2** — супервизор (роль QA-lead, модель senior) выносит решение; для `Go with risks` / `No-Go`
   граф приостанавливается через human-gate и возобновляется после подтверждения.
 
 ## Веса
@@ -107,11 +110,19 @@ src/qa_agent/
 
 ## Модели (RouterAI)
 
-| Тир | Модель |
+Модели задаются через `.env` (`MODEL_SENIOR` / `MODEL_JUNIOR` / `MODEL_EMBEDDING`).
+Значения по умолчанию (см. `src/qa_agent/config.py`):
+
+| Тир | Модель по умолчанию |
 |---|---|
 | senior | `openai/gpt-4o` |
 | junior | `openai/gpt-4o-mini` |
 | embedding | `openai/text-embedding-3-small` |
+
+В поставляемом `.env` модели переопределены на `deepseek/deepseek-v4-pro` (senior)
+и `deepseek/deepseek-v4-flash` (junior) — пример обоснованного выбора: senior для
+аналитики/скоринга/супервизора, junior для извлечения и классификации; эмбеддинги
+всегда `openai/text-embedding-3-small` (1536-dim, pgvector).
 
 ## Тестирование
 

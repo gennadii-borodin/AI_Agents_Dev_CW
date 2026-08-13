@@ -54,7 +54,7 @@ RAG-retrieval. Метрики и скоринг — детерминирован
             │              │               │                 │
    ┌────────▼───────┐ ┌────▼──────────┐ ┌───▼─────────┐ ┌────▼─────────────┐
    │ TOOLS (function calling)                             │ MONITORING       │
-   │ 4 собственных: SQL / RAG (см. §5)                    │ Arize Phoenix    │
+   │ 5 собственных: SQL / RAG (см. §5)                    │ Arize Phoenix    │
    │ встроенные DeepAgents: ls/read_file/… , task         │ (OpenInference)  │
    │   (execute — только при sandbox-бэкенде)             │  трассы по узлам │
    │                                                    │  метрики/стоимость│
@@ -69,9 +69,9 @@ RAG-retrieval. Метрики и скоринг — детерминирован
                                      │
         ┌────────────────────────────▼───────────────────────────────┐
         │   LLM Model Router  →  RouterAI (https://routerai.ru/api/v1)  │
-        │   senior : openai/gpt-4o            (анализ, скоринг, supervise) │
-        │   junior : openai/gpt-4o-mini       (извлечение, классификация)  │
-        │   embed  : openai/text-embedding-3-small (RAG)                     │
+        │   senior : MODEL_SENIOR  (.env; дефолт openai/gpt-4o, в .env deepseek-v4-pro)   │
+        │   junior : MODEL_JUNIOR  (.env; дефолт gpt-4o-mini, в .env deepseek-v4-flash)   │
+        │   embed  : MODEL_EMBEDDING (openai/text-embedding-3-small, RAG)                  │
         └───────────────────────────────────────────────────────────────────┘
 ```
 
@@ -86,12 +86,12 @@ RAG-retrieval. Метрики и скоринг — детерминирован
 | **Supervisor** | Reason: планирование подзадач; Act: делегирование субагентам через `task`; Observe: оценка результатов, решение о следующем шаге |
 | **SubAgentMiddleware** | Инструмент `task` + декларативные субагенты `subagents=[...]`: изоляция контекста, наследование tools, per-subagent model/skills/response_format |
 | **SkillsMiddleware** | Загрузка навыков один раз за сессию: индекс `SKILL.md` в системный промпт (name/description/path), progressive disclosure — чтение полного текста агентом по требованию; фиксация `metadata.version` |
-| **MemoryMiddleware** | `memory=["/memory/AGENTS.md"]`: процедурная память загружается в системный промпт при старте |
+| **MemoryMiddleware** | `memory=["src/qa_agent/AGENTS.md"]`: процедурная память загружается в системный промпт при старте |
 | **HumanInTheLoopMiddleware** | `interrupt_on={"tool": ...}`: пауза графа на подтверждение человека перед вызовом (QA-lead gate); требует checkpointer (PostgresSaver) |
 | **Coverage Analyst** | Матрица трассировки REQ→TC (SQL), weighted coverage; **LLM-верификация реального покрытия** и классификация пробелов (negative-only, косвенное) |
 | **Test Design Analyst** | Оценка техник тест-дизайна, расчёт TestDesignScore: **LLM-классификация** boundary/negative, качества oracle и воспроизводимости; веса агрегируются детерминированно |
 | **Standards Analyst** | Проверка артефактов: формальные правила детерминированы, семантические (запрещённые формулировки, чувствительные данные, дух правила) — **LLM**; реестр `QARule` синтезируется из `qa_standarts.md` через LLM |
-| **QA-lead node** | Агрегация метрик (evidence), **LLM-решение** (senior) по residual risk и рекомендации Go/Go-with-risks/No-Go |
+| **Supervisor (QA-lead)** | Супервизор (модель senior) агрегирует метрики (evidence) и принимает **LLM-решение** по residual risk: Go/Go-with-risks/No-Go. Отдельного узла QA-lead в графе нет — это роль супервизора. |
 | **Output validation** | Pydantic-валидация отчётов, повторная попытка при невалидном выводе, проверка запрещённых формулировок |
 
 ---
@@ -125,14 +125,15 @@ RAG-retrieval. Метрики и скоринг — детерминирован
 | Инструмент | Детерминированный слой | LLM-слой | Ошибки |
 |---|---|---|---|
 | `check_requirements_coverage` | SQL: JOIN requirements↔test_cases, weighted coverage, кандидаты пробелов | верификация «реального» покрытия, классификация negative-only/косвенных пробелов | нет данных → ошибка с кодом и сообщением, retry |
-| `retrieve_qa_rules` | pgvector (cosine + опц. tsvector hybrid, top_k задаёт агент) | формулировка запроса и повторный поиск — агент-LLM | пустой результат → вернуть пустой список + рекомендацию |
+| `retrieve_qa_rules` | pgvector (cosine, top_k задаёт агент; tsvector-гибрид не реализован) | формулировка запроса и повторный поиск — агент-LLM | пустой результат → вернуть пустой список + рекомендацию |
+| `retrieve_requirements` | pgvector (cosine, top_k задаёт агент) | формулировка запроса и повторный поиск — агент-LLM | пустой результат → вернуть пустой список + рекомендацию |
 | `find_duplicate_cases` | SQL: кандидаты дублей по нормализованному названию/содержимому | подтверждение семантических дублей (разные формулировки одной проверки) | — |
 | `evaluate_quality_gate` | формальный чек-лист (id, длина, поля, steps с expected_result) | запрещённые/расплывчатые формулировки, чувствительные данные, «реальное» соответствие правилу | невалидный TC → строка с причиной проверки |
 
 SOP каждого инструмента описан в коде (docstring-описание для модели):
 что делает, какие аргументы, что возвращает, как интерпретировать результат.
 
-Набор инструментов агента = 4 собственных (`tools=`) + встроенные DeepAgents
+Набор инструментов агента = 5 собственных (`tools=`) + встроенные DeepAgents
 (файловая система `ls/read_file/write_file/edit_file/glob/grep`, делегирование `task`;
 `execute` — только при sandbox-бэкенде). Навыки инструментами не являются: они лишь
 добавляют процедурное знание в промпт. Инструменты не дублируются с навыками:
@@ -149,8 +150,10 @@ SOP каждого инструмента описан в коде (docstring-о
 - **RAG-сервис**: embedding (`openai/text-embedding-3-small`) → query → top_k похожих чанков.
 - **Агент-ориентированный retrieval**: субагент формулирует запрос, выбирает `top_k` и фильтр
   (например, `scope=api_tests`), решает, нужен ли повторный поиск.
-- **Гибридный поиск (опционально)**: cosine similarity + `tsvector` full-text с взвешиванием
-  и ре-ранком — повышает точность для коротких/специфичных запросов.
+- **Гибридный поиск (`tsvector`) — НЕ РЕАЛИЗОВАН.** В коде (`db/repository.py`) применяется
+  только cosine similarity (pgvector `cosine_distance`). Расширение cosine + `tsvector`
+  full-text с ре-ранком возможно как улучшение точности для коротких/специфичных запросов,
+  но пока не добавлено.
 - **Отличие от skills**: RAG отдаёт фактические данные (тексты стандартов/требований);
   skills поставляют процедурное знание («как проверять») и не дублируют retrieval.
 
@@ -158,17 +161,27 @@ SOP каждого инструмента описан в коде (docstring-о
 
 ## 7. Выбор моделей (Требование 1)
 
-- **ModelRouter** — конфигурируемое сопоставление «тип задачи → модель».
+- **ModelRouter** — конфигурируемое сопоставление «тип задачи (tier) → модель»
+  (`src/qa_agent/llm/router.py`). Модели задаются через `.env`:
+  `MODEL_SENIOR` / `MODEL_JUNIOR` / `MODEL_EMBEDDING`; значения по умолчанию —
+  `openai/gpt-4o`, `openai/gpt-4o-mini`, `openai/text-embedding-3-small`
+  (`src/qa_agent/config.py`). В поставляемом `.env` переопределены на
+  `deepseek/deepseek-v4-pro` (senior) и `deepseek/deepseek-v4-flash` (junior).
 - В DeepAgents модели передаются экземплярами `langchain_openai.ChatOpenAI`
   (`base_url="https://routerai.ru/api/v1"`); строки вида `openai:...` не используются
   (ведут в OpenAI Responses API).
-- Junior (`openai/gpt-4o-mini`): извлечение фактов, классификация, простые проверки.
-- Senior (`openai/gpt-4o`): аналитика, скоринг, супервизор, итоговый отчёт,
-  сложные суждения по покрытию.
+- Junior (в рантайме `deepseek/deepseek-v4-flash`): извлечение фактов, классификация,
+  простые проверки; используется субагентом Standards Analyst.
+- Senior (в рантайме `deepseek/deepseek-v4-pro`): аналитика, скоринг, супервизор,
+  итоговый отчёт, сложные суждения по покрытию; используется субагентами Coverage
+  и TestDesign, а также самим супервизором.
 - Per-subagent: модель субагента переопределяется полем `model=` спека
-  (например, Standards Analyst на junior, Coverage/TestDesign — на senior).
-- Fallback: сбой junior → повтор на senior (ограниченное число попыток).
-- Embeddings: `OpenAIEmbeddings(model="openai/text-embedding-3-small", base_url=...)`.
+  (Standards Analyst → junior, Coverage/TestDesign → senior; см. `agents/__init__.py`).
+- Embeddings: `OpenAIEmbeddings(model="openai/text-embedding-3-small", base_url=...)`,
+  размерность 1536, используется для pgvector-RAG.
+- **Fallback junior → senior — НЕ РЕАЛИЗОВАН.** При сбое junior-вызова повтор
+  выполняется с теми же параметрами (`max_retries` из `ChatOpenAI`), переключения
+  на senior-модель нет. Это известное ограничение, не блокирующее штатную работу.
 
 ---
 
