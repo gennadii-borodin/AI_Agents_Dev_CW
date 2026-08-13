@@ -508,3 +508,60 @@ def test_run_review_recursion_limit_returns_error_report(
     report = run_review("feature-x")
     assert report.decision is ReleaseDecision.ERROR
     assert "лимит шагов" in report.rationale
+
+
+def test_run_review_falls_back_without_checkpointer_on_db_down(
+    router: ModelRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Недоступность БД (connect падает) не крашит прогон; human-gate офлайн."""
+    import psycopg
+    from langgraph.errors import GraphInterrupt
+
+    from qa_agent.graph.review_graph import run_review
+
+    monkeypatch.setattr("qa_agent.graph.review_graph._validate_inputs", lambda f: None)
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(psycopg.Connection, "connect", _boom)
+
+    class _FakeGraph:
+        def stream(self, inputs: Any, config: Any, subgraphs: bool = False) -> Any:
+            raise GraphInterrupt()
+
+    monkeypatch.setattr(
+        "qa_agent.graph.review_graph.create_review_graph", lambda *a, **k: _FakeGraph()
+    )
+
+    report = run_review("feature-x")
+    assert report.decision is ReleaseDecision.NO_GO
+    assert report.needs_human_approval is True
+    assert "офлайн" in report.rationale
+
+
+def test_run_review_generates_unique_thread_id_per_run(
+    router: ModelRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Повторный запуск той же фичи получает разный thread_id (изоляция run-ов)."""
+    from qa_agent.graph.review_graph import run_review
+
+    monkeypatch.setattr("qa_agent.graph.review_graph._validate_inputs", lambda f: None)
+    monkeypatch.setattr("qa_agent.graph.review_graph._db_dsn", lambda: None)
+
+    captured: list[str] = []
+
+    class _FakeGraph:
+        def stream(self, inputs: Any, config: Any, subgraphs: bool = False) -> Any:
+            captured.append(config["configurable"]["thread_id"])
+            yield {"values": {"messages": []}}
+
+    monkeypatch.setattr(
+        "qa_agent.graph.review_graph.create_review_graph", lambda *a, **k: _FakeGraph()
+    )
+
+    run_review("feature-x")
+    run_review("feature-x")
+    assert len(captured) == 2
+    assert captured[0] != captured[1]
+    assert captured[0].startswith("feature-x:")

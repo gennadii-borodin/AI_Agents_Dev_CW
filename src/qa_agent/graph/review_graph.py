@@ -8,7 +8,9 @@
 """
 
 import json
+import logging
 import re
+import uuid
 from typing import Any
 
 from deepagents import (
@@ -41,6 +43,8 @@ from qa_agent.llm.router import TaskTier, get_router
 from qa_agent.models.report import ReleaseDecision, ReleaseReport
 from qa_agent.tools.agent_tools import AGENT_TOOLS
 from qa_agent.tracing.spans import span, traced
+
+logger = logging.getLogger(__name__)
 
 register_harness_profile(
     "openai",
@@ -170,17 +174,27 @@ def _validate_inputs(feature: str) -> ReleaseReport | None:
 def run_review(
     feature: str,
     cost_tracker: CostTracker | None = None,
+    thread_id: str | None = None,
+    resume: bool = False,
+    human_decision: str | None = None,
 ) -> ReleaseReport:
     """Запускает полный QA-review фичи и возвращает release quality report.
 
     Branch 1 — пустые/невалидные данные → отчёт Error без вызова LLM.
     Branch 2 — решение QA-lead; при Go with risks / No-Go граф приостанавливается
-    для подтверждения человека и возобновляется.
+    для подтверждения человека и возобновляется (если доступен checkpointer).
 
     Args:
         feature: имя фичи.
         cost_tracker: опциональный трекер стоимости LLM-вызовов; если задан,
             к графу подключается CostTrackingCallback.
+        thread_id: идентификатор прогона (checkpoint thread). По умолчанию
+            генерируется уникальным (``<feature>:<rand>``), чтобы повторный запуск
+            не продолжал старый thread. Можно передать явно для возобновления.
+        resume: если True — продолжить прерванный прогон из чекпоинта (inputs=None),
+            не отправляя исходное сообщение заново.
+        human_decision: принудительный ответ human-gate (``"да"``/``"нет"``);
+            если задан, stdin не используется.
 
     Returns:
         ReleaseReport с рекомендацией и сводками.
@@ -199,14 +213,24 @@ def run_review(
         f"заполнив все поля ReleaseReport на основе реальных данных от субагентов."
     )
     inputs: Any = {"messages": [("user", user_msg)]}
-    config: Any = {"configurable": {"thread_id": feature}}
+    effective_thread_id = thread_id or f"{feature}:{uuid.uuid4().hex[:8]}"
+    config: Any = {"configurable": {"thread_id": effective_thread_id}}
     config["recursion_limit"] = get_settings().recursion_limit
     if cost_tracker is not None:
         config["callbacks"] = [CostTrackingCallback(cost_tracker)]
 
     if dsn is None:
         graph = create_review_graph(feature)
-        return _run_graph(graph, inputs, config, feature, cost_tracker=cost_tracker)
+        return _run_graph(
+            graph,
+            inputs,
+            config,
+            feature,
+            cost_tracker=cost_tracker,
+            checkpointer_available=False,
+            resume=resume,
+            human_decision=human_decision,
+        )
 
     from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
     from psycopg import Connection
@@ -218,14 +242,38 @@ def run_review(
             ("qa_agent.models.report", "ReleaseDecision"),
         }
     )
-    with Connection.connect(
-        dsn, autocommit=True, prepare_threshold=0, row_factory=dict_row
-    ) as conn:
-        saver = PostgresSaver(conn, serde=serde)
-        saver.setup()
-        graph = create_review_graph(feature, checkpointer=saver)
+    try:
+        with Connection.connect(
+            dsn, autocommit=True, prepare_threshold=0, row_factory=dict_row
+        ) as conn:
+            saver = PostgresSaver(conn, serde=serde)
+            saver.setup()
+            graph = create_review_graph(feature, checkpointer=saver)
+            return _run_graph(
+                graph,
+                inputs,
+                config,
+                feature,
+                cost_tracker=cost_tracker,
+                checkpointer_available=True,
+                resume=resume,
+                human_decision=human_decision,
+            )
+    except Exception:  # noqa: BLE001 — БД недоступна: фолбэк на in-memory
+        logger.warning(
+            "Checkpointer (Postgres) недоступен, прогон без сохранения состояния; "
+            "human-gate не сможет возобновиться между процессами."
+        )
+        graph = create_review_graph(feature)
         return _run_graph(
-            graph, inputs, config, feature, cost_tracker=cost_tracker
+            graph,
+            inputs,
+            config,
+            feature,
+            cost_tracker=cost_tracker,
+            checkpointer_available=False,
+            resume=resume,
+            human_decision=human_decision,
         )
 
 
@@ -310,7 +358,14 @@ def _set_run_attributes(sp: Any, report: ReleaseReport | None, feature: str) -> 
 
 
 def _run_graph(
-    graph: Any, inputs: Any, config: Any, feature: str, cost_tracker: Any = None
+    graph: Any,
+    inputs: Any,
+    config: Any,
+    feature: str,
+    cost_tracker: Any = None,
+    checkpointer_available: bool = True,
+    resume: bool = False,
+    human_decision: str | None = None,
 ) -> ReleaseReport:
     """Выполняет граф в потоковом режиме с ранней остановкой по бюджету токенов.
 
@@ -348,12 +403,24 @@ def _run_graph(
             return report
         try:
             try:
-                messages = _stream(inputs)
+                messages = _stream(None if resume else inputs)
             except GraphInterrupt:
+                if not checkpointer_available:
+                    report = ReleaseReport(
+                        feature=feature,
+                        decision=ReleaseDecision.NO_GO,
+                        needs_human_approval=True,
+                        rationale=(
+                            "Подтверждение человека недоступно: checkpointer (БД) "
+                            "офлайн, возобновление прогона невозможно."
+                        ),
+                    )
+                    _set_run_attributes(sp, report, feature)
+                    return report
                 attempts = 0
                 for _ in range(3):
                     attempts += 1
-                    _ask_human(feature)
+                    _ask_human(feature, human_decision)
                     try:
                         messages = _stream(None)
                     except GraphInterrupt:
@@ -486,8 +553,14 @@ def _ai_text(message: object) -> str:
 
 
 @traced("qa_review.human_gate")
-def _ask_human(feature: str) -> str:
-    """Запрашивает решение человека (через stdin в интерактивном режиме)."""
+def _ask_human(feature: str, decision: str | None = None) -> str:
+    """Запрашивает решение человека (через stdin в интерактивном режиме).
+
+    Если ``decision`` задан (``"да"``/``"нет"``), stdin не используется — значение
+    возвращается напрямую (используется флагами --approve/--reject/--no-input).
+    """
+    if decision is not None:
+        return decision
     try:
         return input(f"[human-gate] Подтвердите релизное решение по «{feature}» (да/нет): ")
     except EOFError:
