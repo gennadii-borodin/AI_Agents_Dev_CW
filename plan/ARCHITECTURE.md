@@ -22,7 +22,7 @@ RAG-retrieval. Метрики и скоринг — детерминирован
 ## 2. Схема системы
 
 ```
-                          CLI:  python -m qa_agent review --feature online-store
+                          CLI:  qa_agent review <feature>  (resume <thread_id>; threads list/show)
                                          │
                      вход: requirements.csv · online_store_test_cases.csv · qa_standarts.md
                                          ▼
@@ -87,7 +87,7 @@ RAG-retrieval. Метрики и скоринг — детерминирован
 | **SubAgentMiddleware** | Инструмент `task` + декларативные субагенты `subagents=[...]`: изоляция контекста, наследование tools, per-subagent model/skills/response_format |
 | **SkillsMiddleware** | Загрузка навыков один раз за сессию: индекс `SKILL.md` в системный промпт (name/description/path), progressive disclosure — чтение полного текста агентом по требованию; фиксация `metadata.version` |
 | **MemoryMiddleware** | `memory=["src/qa_agent/AGENTS.md"]`: процедурная память загружается в системный промпт при старте |
-| **HumanInTheLoopMiddleware** | `interrupt_on={"tool": ...}`: пауза графа на подтверждение человека перед вызовом (QA-lead gate); требует checkpointer (PostgresSaver) |
+| **HumanInTheLoopMiddleware** | `interrupt_on={"tool": ...}`: пауза графа на подтверждение человека перед вызовом (QA-lead gate); требует checkpointer (PostgresSaver). При недоступности БД прогон идёт in-memory, а при срабатывании gate без checkpointer возвращается отчёт `NO_GO` «human approval unavailable» |
 | **Coverage Analyst** | Матрица трассировки REQ→TC (SQL), weighted coverage; **LLM-верификация реального покрытия** и классификация пробелов (negative-only, косвенное) |
 | **Test Design Analyst** | Оценка техник тест-дизайна, расчёт TestDesignScore: **LLM-классификация** boundary/negative, качества oracle и воспроизводимости; веса агрегируются детерминированно |
 | **Standards Analyst** | Проверка артефактов: формальные правила детерминированы, семантические (запрещённые формулировки, чувствительные данные, дух правила) — **LLM**; реестр `QARule` синтезируется из `qa_standarts.md` через LLM |
@@ -198,6 +198,12 @@ SOP каждого инструмента описан в коде (docstring-о
   - `Go with risks` / `No-Go` → human approval gate: граф ставится на паузу через
     `interrupt_on` (HumanInTheLoopMiddleware), решение QA-лида возвращается,
     выполнение возобновляется через checkpointer (PostgresSaver).
+- Каждый прогон получает уникальный `thread_id` (`<feature>:<rand>`); повторный
+  `review` начинает новый прогон. Прерванный прогон возобновляется CLI-командой
+  `qa_agent resume <thread_id>` (стриминг `None` из чекпоинта). Подтверждение gate
+  можно автоматизировать флагами `--approve`/`--reject`/`--no-input`.
+- При недоступном checkpointer (БД офлайн) возобновление между процессами невозможно
+  — gate завершается отчётом `NO_GO` «human approval unavailable (БД офлайн)».
 - Retry графа ограничен; на узлы и инструменты наложены лимиты.
 - Навыки SkillsMiddleware загружаются один раз при старте сессии; при недоступном
   навыке — fallback на статические инструменты и эскалация (не блокирует граф).
@@ -212,7 +218,10 @@ SOP каждого инструмента описан в коде (docstring-о
 - **Трассировка**: OpenInference/Phoenix покрывает каждый шаг графа и вызов инструмента.
 - **Ограничения**: retry (max 3, экспоненциальный backoff), circuit breaker на инструментах,
   бюджет токенов (`TokenBudgetExceeded` в `CostTracker`; `token_budget` из `.env` прокидывается
-  в `run_review` и при превышении прогон завершается отчётом `Error`), recursion limit.
+  в `run_review` и при превышении прогон завершается отчётом `Error`), лимит шагов графа
+  (`recursion_limit`, `RECURSION_LIMIT` из `.env`, по умолчанию 50; при исчерпании — отчёт
+  `Error`). Checkpointer (`PostgresSaver`) подключается при доступности БД; при сбое
+  подключения прогон откатывается на in-memory граф (graceful fallback) без падения.
 - **Защита вывода**: pydantic-схемы, bounded повтор при невалидном JSON,
   проверка запрещённых формулировок, исключение чувствительных данных.
 
