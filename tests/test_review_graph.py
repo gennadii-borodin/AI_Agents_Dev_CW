@@ -11,6 +11,7 @@ from langchain_core.messages import AIMessage
 from langchain_openai import ChatOpenAI
 
 from qa_agent.config import Settings
+from qa_agent.evaluation.metrics import CostTracker, TokenBudgetExceeded
 from qa_agent.llm.router import ModelRouter
 from qa_agent.models.report import ReleaseDecision, ReleaseReport
 
@@ -259,3 +260,49 @@ def test_extract_report_tool_call_priority_over_text() -> None:
     result = _extract_report({"messages": [text_msg, tool_msg]})
     assert result.decision is ReleaseDecision.GO
     assert result.rationale == "ok"
+
+
+def test_run_review_wires_budget_from_settings(
+    router: ModelRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run_review прокидывает token_budget из настроек в CostTracker."""
+    from qa_agent.config import get_settings
+    from qa_agent.graph.review_graph import run_review
+
+    monkeypatch.setattr("qa_agent.graph.review_graph._validate_inputs", lambda f: None)
+    monkeypatch.setattr("qa_agent.graph.review_graph._db_dsn", lambda: None)
+
+    class _FakeGraph:
+        def invoke(self, inputs: Any, config: Any) -> ReleaseReport:
+            return ReleaseReport(feature="feature-x", decision=ReleaseDecision.GO)
+
+    monkeypatch.setattr(
+        "qa_agent.graph.review_graph.create_review_graph", lambda *a, **k: _FakeGraph()
+    )
+
+    tracker = CostTracker()  # бюджет явно не задан
+    run_review("feature-x", cost_tracker=tracker)
+    assert tracker.token_budget == get_settings().token_budget
+
+
+def test_run_review_enforces_token_budget(
+    router: ModelRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Превышение бюджета токенов прерывает прогон с отчётом Error."""
+    from qa_agent.graph.review_graph import run_review
+
+    monkeypatch.setattr("qa_agent.graph.review_graph._validate_inputs", lambda f: None)
+    monkeypatch.setattr("qa_agent.graph.review_graph._db_dsn", lambda: None)
+
+    class _BoomGraph:
+        def invoke(self, inputs: Any, config: Any) -> ReleaseReport:
+            raise TokenBudgetExceeded("over budget")
+
+    monkeypatch.setattr(
+        "qa_agent.graph.review_graph.create_review_graph", lambda *a, **k: _BoomGraph()
+    )
+
+    tracker = CostTracker(token_budget=10)
+    report = run_review("feature-x", cost_tracker=tracker)
+    assert report.decision is ReleaseDecision.ERROR
+    assert "бюджет" in report.rationale.lower()

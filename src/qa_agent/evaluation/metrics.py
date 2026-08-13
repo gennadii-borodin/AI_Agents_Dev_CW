@@ -43,16 +43,35 @@ class RunCost:
         }
 
 
+class TokenBudgetExceeded(RuntimeError):
+    """Превышен заданный бюджет токенов прогона."""
+
+
 class CostTracker:
     """Потокобезопасный аккумулятор токенов и стоимости."""
 
-    def __init__(self) -> None:
+    def __init__(self, token_budget: int | None = None) -> None:
         self._lock = Lock()
         self._prompt = 0
         self._completion = 0
         self._total = 0
         self._cost = 0.0
         self._calls = 0
+        self._token_budget = token_budget
+
+    @property
+    def token_budget(self) -> int | None:
+        """Заданный бюджет токенов (None — без ограничений)."""
+        return self._token_budget
+
+    def set_budget(self, budget: int | None) -> None:
+        """Устанавливает бюджет токенов прогона."""
+        self._token_budget = budget
+
+    def is_exceeded(self) -> bool:
+        """True, если накоплено токенов больше заданного бюджета."""
+        with self._lock:
+            return self._token_budget is not None and self._total > self._token_budget
 
     def add(self, model: str, prompt_tokens: int, completion_tokens: int) -> None:
         """Учитывает один LLM-вызов по числу токенов и модели."""
@@ -65,6 +84,10 @@ class CostTracker:
             self._total += prompt_tokens + completion_tokens
             self._cost += cost
             self._calls += 1
+            if self._token_budget is not None and self._total > self._token_budget:
+                raise TokenBudgetExceeded(
+                    f"Превышен бюджет токенов: {self._total} > {self._token_budget}"
+                )
 
     def snapshot(self) -> RunCost:
         """Возвращает копию накопленных метрик."""
@@ -146,5 +169,6 @@ __all__ = [
     "CostTracker",
     "CostTrackingCallback",
     "RunCost",
+    "TokenBudgetExceeded",
     "_MODEL_PRICING",
 ]

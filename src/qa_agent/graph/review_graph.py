@@ -28,7 +28,11 @@ from qa_agent.agents import SUPERVISOR_SYSTEM_PROMPT, build_subagents
 from qa_agent.config import PROJECT_ROOT, get_settings
 from qa_agent.db.repository import fetch_requirements
 from qa_agent.db.schema import get_engine
-from qa_agent.evaluation.metrics import CostTracker, CostTrackingCallback
+from qa_agent.evaluation.metrics import (
+    CostTracker,
+    CostTrackingCallback,
+    TokenBudgetExceeded,
+)
 from qa_agent.llm.router import TaskTier, get_router
 from qa_agent.models.report import ReleaseDecision, ReleaseReport
 from qa_agent.tools.agent_tools import AGENT_TOOLS
@@ -168,6 +172,9 @@ def run_review(
     if early is not None:
         return early
 
+    if cost_tracker is not None and cost_tracker.token_budget is None:
+        cost_tracker.set_budget(get_settings().token_budget)
+
     dsn = _db_dsn()
     user_msg = (
         f"Проведи комплексный QA-review фичи «{feature}». Используй субагентов и "
@@ -181,7 +188,7 @@ def run_review(
 
     if dsn is None:
         graph = create_review_graph(feature)
-        return _run_graph(graph, inputs, config, feature)
+        return _run_graph(graph, inputs, config, feature, cost_tracker=cost_tracker)
 
     from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
     from psycopg import Connection
@@ -199,16 +206,42 @@ def run_review(
         saver = PostgresSaver(conn, serde=serde)
         saver.setup()
         graph = create_review_graph(feature, checkpointer=saver)
-        return _run_graph(graph, inputs, config, feature)
+        return _run_graph(
+            graph, inputs, config, feature, cost_tracker=cost_tracker
+        )
 
 
-def _run_graph(graph: Any, inputs: Any, config: Any, feature: str) -> ReleaseReport:
-    """Выполняет граф с обработкой human-gate (GraphInterrupt)."""
+def _token_budget_error(feature: str, tracker: Any) -> ReleaseReport:
+    """Формирует отчёт об ошибке при превышении бюджета токенов прогона."""
+    detail = ""
+    if tracker is not None:
+        snap = tracker.snapshot()
+        budget = tracker.token_budget
+        detail = f" Использовано токенов: {snap.total_tokens} (лимит: {budget})."
+    return ReleaseReport(
+        feature=feature,
+        decision=ReleaseDecision.ERROR,
+        rationale="Превышен бюджет токенов прогона." + detail,
+    )
+
+
+def _run_graph(
+    graph: Any, inputs: Any, config: Any, feature: str, cost_tracker: Any = None
+) -> ReleaseReport:
+    """Выполняет граф с обработкой human-gate (GraphInterrupt) и бюджета токенов."""
     report: ReleaseReport | None = None
+
+    def _budget_exceeded() -> bool:
+        return cost_tracker is not None and cost_tracker.is_exceeded()
+
     with span("qa_review.run_graph", {"qa_review.feature": feature}) as sp:
         try:
             result = graph.invoke(inputs, config)
             report = _extract_report(result)
+            if _budget_exceeded():
+                report = _token_budget_error(feature, cost_tracker)
+        except TokenBudgetExceeded:
+            report = _token_budget_error(feature, cost_tracker)
         except GraphInterrupt:
             attempts = 0
             for _ in range(3):
@@ -217,6 +250,11 @@ def _run_graph(graph: Any, inputs: Any, config: Any, feature: str) -> ReleaseRep
                 try:
                     result = graph.invoke(None, config)
                     report = _extract_report(result)
+                    if _budget_exceeded():
+                        report = _token_budget_error(feature, cost_tracker)
+                        break
+                except TokenBudgetExceeded:
+                    report = _token_budget_error(feature, cost_tracker)
                     break
                 except GraphInterrupt:
                     continue

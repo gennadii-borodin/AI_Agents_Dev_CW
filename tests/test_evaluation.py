@@ -4,7 +4,12 @@ from typing import Any
 
 import pytest
 
-from qa_agent.evaluation.metrics import CostTracker, CostTrackingCallback, RunCost
+from qa_agent.evaluation.metrics import (
+    CostTracker,
+    CostTrackingCallback,
+    RunCost,
+    TokenBudgetExceeded,
+)
 from qa_agent.evaluation.retry import (
     CircuitBreaker,
     CircuitBreakerOpenError,
@@ -79,6 +84,32 @@ def test_cost_callback_usage_metadata() -> None:
     snap = tracker.snapshot()
     assert snap.prompt_tokens == 5
     assert snap.completion_tokens == 7
+
+
+def test_cost_tracker_budget_exceeded_raises() -> None:
+    """Превышение бюджета токенов поднимает TokenBudgetExceeded."""
+    tracker = CostTracker(token_budget=100)
+    tracker.add("openai/gpt-4o", 60, 30)  # 90 <= 100, ок
+    assert tracker.is_exceeded() is False
+    with pytest.raises(TokenBudgetExceeded):
+        tracker.add("openai/gpt-4o", 50, 50)  # 190 > 100
+    assert tracker.is_exceeded() is True
+
+
+def test_cost_tracker_no_budget_is_unbounded() -> None:
+    """Без бюджета накопление не ограничено."""
+    tracker = CostTracker()
+    tracker.add("openai/gpt-4o", 10_000_000, 10_000_000)
+    assert tracker.is_exceeded() is False
+
+
+def test_cost_tracker_set_budget() -> None:
+    """set_budget включает контроль лимита."""
+    tracker = CostTracker()
+    tracker.add("openai/gpt-4o", 10, 10)
+    tracker.set_budget(5)
+    assert tracker.token_budget == 5
+    assert tracker.is_exceeded() is True
 
 
 # --- retry / circuit breaker ---------------------------------------------
