@@ -9,6 +9,7 @@ import pytest
 from langchain_openai import ChatOpenAI
 
 from qa_agent.config import Settings
+from qa_agent.llm.retry import RetryingChatModel
 from qa_agent.llm.router import ModelRouter
 
 
@@ -61,19 +62,20 @@ def test_build_subagents_models_and_skills(router: ModelRouter) -> None:
 
     coverage = subs["coverage_analyst"]
     model = coverage["model"]
-    assert isinstance(model, ChatOpenAI)
-    assert model.model_name == "openai/gpt-4o"
-    assert "routerai.ru" in str(getattr(model, "openai_api_base", ""))
+    assert isinstance(model, RetryingChatModel)
+    assert isinstance(model._inner, ChatOpenAI)
+    assert model._inner.model_name == "openai/gpt-4o"
+    assert "routerai.ru" in str(getattr(model._inner, "openai_api_base", ""))
     assert coverage["skills"] == ["src/qa_agent/skills"]
 
     test_design = subs["test_design_analyst"]
-    assert isinstance(test_design["model"], ChatOpenAI)
-    assert test_design["model"].model_name == "openai/gpt-4o"
+    assert isinstance(test_design["model"], RetryingChatModel)
+    assert test_design["model"]._inner.model_name == "openai/gpt-4o"
     assert test_design["skills"] == ["src/qa_agent/skills"]
 
     standards = subs["standards_analyst"]
-    assert isinstance(standards["model"], ChatOpenAI)
-    assert standards["model"].model_name == "openai/gpt-4o-mini"
+    assert isinstance(standards["model"], RetryingChatModel)
+    assert standards["model"]._inner.model_name == "openai/gpt-4o-mini"
     assert standards["skills"] == ["src/qa_agent/skills"]
 
 

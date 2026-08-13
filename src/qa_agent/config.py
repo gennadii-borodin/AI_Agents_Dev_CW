@@ -59,6 +59,16 @@ class Settings(BaseSettings):
     token_budget: int = 500_000
     recursion_limit: int = 50
 
+    # Retry LLM-вызовов (экспоненциальный backoff + Retry-After + jitter + fallback).
+    # max_retries (выше) оставлен для обратной совместимости; здесь — явная стратегия.
+    retry_max_attempts: int = 4
+    retry_base_delay: float = 1.0
+    retry_max_delay: float = 30.0
+    retry_budget_seconds: float = 120.0
+    retry_jitter_fraction: float = 0.5
+    # Модель fallback (идентификатор RouterAI). Пусто — fallback не используется.
+    model_fallback: str = ""
+
     # Саммаризация истории (SummarizationMiddleware, P3):
     # trigger — порог токенов контекста для запуска саммаризации;
     # keep — сколько последних сообщений оставлять после саммаризации.

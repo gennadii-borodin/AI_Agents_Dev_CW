@@ -1,9 +1,11 @@
 """Тесты ModelRouter."""
 
 import pytest
+from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 
 from qa_agent.config import Settings
+from qa_agent.llm.retry import RetryingChatModel
 from qa_agent.llm.router import (
     ModelRouter,
     TaskTier,
@@ -40,11 +42,13 @@ def test_model_id_mapping() -> None:
 
 
 def test_chat_model_uses_routerai() -> None:
-    """chat_model строит ChatOpenAI с base_url RouterAI и нужной моделью."""
+    """chat_model оборачивает ChatOpenAI (base_url RouterAI) в RetryingChatModel."""
     router = ModelRouter(settings=_settings())
     model = router.chat_model(TaskTier.SENIOR)
-    assert isinstance(model, ChatOpenAI)
-    assert model.model_name == "openai/gpt-4o"
+    assert isinstance(model, RetryingChatModel)
+    assert isinstance(model, BaseChatModel)
+    assert isinstance(model._inner, ChatOpenAI)
+    assert model._inner.model_name == "openai/gpt-4o"
 
 
 def test_embeddings_client() -> None:
@@ -58,6 +62,8 @@ def test_embeddings_client() -> None:
 def test_convenience_wrappers(monkeypatch: pytest.MonkeyPatch) -> None:
     """Функции-обёртки возвращают клиентов нужных типов."""
     monkeypatch.setattr("qa_agent.llm.router.get_settings", _settings)
-    assert isinstance(get_chat_model(TaskTier.JUNIOR), ChatOpenAI)
+    chat = get_chat_model(TaskTier.JUNIOR)
+    assert isinstance(chat, RetryingChatModel)
+    assert isinstance(chat._inner, ChatOpenAI)
     assert isinstance(get_embeddings(), OpenAIEmbeddings)
     assert isinstance(get_router(), ModelRouter)

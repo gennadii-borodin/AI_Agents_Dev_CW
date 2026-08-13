@@ -43,6 +43,7 @@ from qa_agent.evaluation.metrics import (
     CostTrackingCallback,
     TokenBudgetExceeded,
 )
+from qa_agent.llm.retry import LLMRetryExhausted
 from qa_agent.llm.router import TaskTier, get_router
 from qa_agent.models.report import (
     CoverageSummary,
@@ -495,6 +496,20 @@ def _recursion_limit_error(feature: str, limit: int) -> ReleaseReport:
     )
 
 
+def _llm_unavailable_error(feature: str, exc: LLMRetryExhausted) -> ReleaseReport:
+    """Отчёт об ошибке, когда LLM недоступен после всех попыток и fallback."""
+    return ReleaseReport(
+        feature=feature,
+        decision=ReleaseDecision.ERROR,
+        rationale=(
+            "LLM недоступен: исчерпаны попытки основной модели и fallback "
+            f"(временные сбои API, напр. 429 RateLimit). Попыток: {exc.attempts}. "
+            "Проверьте лимиты/квоту RouterAI и доступность модели. "
+            "Числовые метрики (coverage/test_design) заполнены детерминированным слоем."
+        ),
+    )
+
+
 def _stream_report_messages(chunk: Any) -> list[Any] | None:
     """Извлекает список сообщений из чанка graph.stream (с учётом subgraphs).
 
@@ -690,6 +705,11 @@ def _run_graph(
         except GraphRecursionError:
             sp.set_attribute("qa_review.recursion_limit_hit", True)
             report = _recursion_limit_error(feature, get_settings().recursion_limit)
+        except LLMRetryExhausted as exc:
+            # Исчерпаны попытки основной модели и fallback — завершаем корректно,
+            # без raw traceback: детерминированные поля заполнятся драйвером.
+            sp.set_attribute("qa_review.llm_unavailable", True)
+            report = _llm_unavailable_error(feature, exc)
         except Exception:  # noqa: BLE001 — бюджет может превыситься внутри графа
             if _exceeded():
                 report = _token_budget_error(feature, cost_tracker)

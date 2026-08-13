@@ -6,9 +6,11 @@
 
 from enum import StrEnum
 
+from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 
 from qa_agent.config import Settings, get_settings
+from qa_agent.llm.retry import RetryConfig, RetryingChatModel
 
 
 class TaskTier(StrEnum):
@@ -33,14 +35,31 @@ class ModelRouter:
             return self._settings.model_embedding
         return self._settings.model_junior
 
-    def chat_model(self, tier: TaskTier = TaskTier.JUNIOR, **kwargs: object) -> ChatOpenAI:
-        """Создаёт ChatOpenAI для заданного тира (retry из настроек)."""
-        return ChatOpenAI(
+    def chat_model(self, tier: TaskTier = TaskTier.JUNIOR, **kwargs: object) -> BaseChatModel:
+        """Создаёт ChatOpenAI для заданного тира с retry/backoff/fallback.
+
+        Внутренняя модель создаётся с ``max_retries=0`` — повторы и переключение
+        на fallback полностью берёт на себя :class:`RetryingChatModel`.
+        """
+        inner = ChatOpenAI(
             model=self.model_id(tier),
             base_url=self._settings.routerai_base_url,
             api_key=self._settings.routerai_api_key,
-            max_retries=self._settings.max_retries,
+            max_retries=0,
             **kwargs,
+        )
+        fallback: ChatOpenAI | None = None
+        if self._settings.model_fallback:
+            fallback = ChatOpenAI(
+                model=self._settings.model_fallback,
+                base_url=self._settings.routerai_base_url,
+                api_key=self._settings.routerai_api_key,
+                max_retries=0,
+            )
+        return RetryingChatModel(  # type: ignore[return-value]
+            inner,
+            retry_config=RetryConfig.from_settings(self._settings),
+            fallback=fallback,
         )
 
     def embeddings(self) -> OpenAIEmbeddings:
@@ -57,8 +76,8 @@ def get_router(settings: Settings | None = None) -> ModelRouter:
     return ModelRouter(settings=settings)
 
 
-def get_chat_model(tier: TaskTier = TaskTier.JUNIOR, **kwargs: object) -> ChatOpenAI:
-    """Удобная обёртка: ChatOpenAI нужного тира."""
+def get_chat_model(tier: TaskTier = TaskTier.JUNIOR, **kwargs: object) -> BaseChatModel:
+    """Удобная обёртка: ChatModel нужного тира (с retry/backoff)."""
     return get_router().chat_model(tier=tier, **kwargs)
 
 

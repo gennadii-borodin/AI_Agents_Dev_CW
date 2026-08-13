@@ -1,6 +1,6 @@
 """Репозиторий: загрузка и чтение данных в PostgreSQL."""
 
-from enum import Enum
+from enum import StrEnum
 
 from sqlalchemy import func, insert, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -291,7 +291,7 @@ def fetch_requirement_docs(
         return result
 
 
-class DataState(str, Enum):
+class DataState(StrEnum):
     """Состояние готовности БД к прогону QA-review."""
 
     READY = "ready"

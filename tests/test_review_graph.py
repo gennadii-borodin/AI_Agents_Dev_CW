@@ -12,6 +12,7 @@ from langchain_openai import ChatOpenAI
 
 from qa_agent.config import Settings, get_settings
 from qa_agent.evaluation.metrics import CostTracker
+from qa_agent.llm.retry import RetryingChatModel
 from qa_agent.llm.router import ModelRouter
 from qa_agent.models.report import ReleaseDecision, ReleaseReport
 
@@ -140,7 +141,8 @@ def test_create_review_graph_spec(router: ModelRouter, monkeypatch: pytest.Monke
     assert "response_format" not in captured
     assert captured["subagents"] is not None
     assert len(captured["subagents"]) == 3
-    assert isinstance(captured["model"], ChatOpenAI)
+    assert isinstance(captured["model"], RetryingChatModel)
+    assert isinstance(captured["model"]._inner, ChatOpenAI)
     assert captured["interrupt_on"] == {"request_human_approval": True}
     tool_names = [t.name for t in captured["tools"]]
     assert "request_human_approval" in tool_names
