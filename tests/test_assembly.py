@@ -5,16 +5,19 @@
 оставались на Pydantic-дефолтах (все нули). Проверяем, что драйвер заполняет
 эти поля напрямую из детерминированных инструментов, а качественную часть
 (decision/risks/rationale) оставляет за LLM. Также проверяем захват
-детальных выводов субагентов по полю name сообщения.
+детальных выводов субагентов по полю name сообщения и корректный сбор
+сообщений из потока графа (node-обновления, дедуп при возобновлении).
 """
 
 import pytest
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 
 from qa_agent.graph.review_graph import (
     SUBAGENT_NAMES,
     _assemble_release_report,
+    _collect_stream_messages,
     _collect_subagent_outputs,
+    _stream_report_messages,
 )
 from qa_agent.models.report import ReleaseDecision, ReleaseReport
 from qa_agent.models.results import (
@@ -127,3 +130,63 @@ def test_collect_subagent_outputs_captures_by_name() -> None:
     assert outputs["coverage_analyst"] == "итог coverage"
     assert outputs["test_design_analyst"] == "итог test_design"
     assert outputs["standards_analyst"] == "итог standards"
+
+
+def test_stream_report_messages_from_node_updates() -> None:
+    """Сообщения собираются из node-обновлений (model/tools), а не только values."""
+    # Режим updates: ключи — имена узлов, поля values нет.
+    chunk = {
+        "model": {"messages": [AIMessage(content="решение", name="qa_review_agent")]},
+        "tools": {"messages": [HumanMessage(content="результат инструмента")]},
+    }
+    assert _stream_report_messages(chunk) == [
+        AIMessage(content="решение", name="qa_review_agent"),
+        HumanMessage(content="результат инструмента"),
+    ]
+    # Корневой чанк со значениями тоже поддерживается.
+    assert _stream_report_messages({"values": {"messages": [AIMessage(content="x")]}}) == [
+        AIMessage(content="x")
+    ]
+
+
+def test_collect_stream_messages_accumulates_across_resume() -> None:
+    """При возобновлении после human-gate сообщения накапливаются, не теряясь.
+
+    Регрессия: замена списка (``any_msgs[:] = ...``) стирала вызов
+    submit_release_report из до-interrupt-фазы, из-за чего отчёт был пустым.
+    """
+    root: list = []
+    any_msgs: list = []
+    pre = (
+        (),
+        {"model": {"messages": [AIMessage(content="до gate", name="qa_review_agent")]}},
+    )
+    post = (
+        (),
+        {
+            "model": {
+                "messages": [
+                    AIMessage(
+                        content="",
+                        name="qa_review_agent",
+                        tool_calls=[
+                            {
+                                "name": "submit_release_report",
+                                "args": {"decision": "Go"},
+                                "id": "c1",
+                            }
+                        ],
+                    )
+                ]
+            }
+        },
+    )
+    _collect_stream_messages(pre, root, any_msgs)
+    _collect_stream_messages(post, root, any_msgs)
+    # Оба сообщения сохранены (дедуп по id), вызов инструмента не потерян.
+    assert len(any_msgs) == 2
+    assert any(
+        getattr(m, "tool_calls", None)
+        and m.tool_calls[0]["name"] == "submit_release_report"
+        for m in any_msgs
+    )

@@ -280,9 +280,16 @@ def create_review_graph(
     # и памяти (они читаются middleware напрямую через backend, минуя проверки
     # FilesystemMiddleware).
     fs_permissions = [
+        # P1: запретить агенту и субагентам читать/писать исходный КОД проекта
+        # (*.py в /src), зависимости (.venv) и тесты (tests) — это предотвращает
+        # «исследование» исходников (причина роста токенов ~1M). Навыки
+        # (src/qa_agent/skills/**) и память (src/qa_agent/AGENTS.md) — это файлы
+        # .md, они НЕ попадают под шаблон *.py и остаются доступными для
+        # SkillsMiddleware/MemoryMiddleware (иначе ломается загрузка навыков,
+        # см. регрессию fab236f).
         FilesystemPermission(
             operations=["read", "write"],
-            paths=["/src/**", "/.venv/**", "/tests/**"],
+            paths=["/src/**/*.py", "/.venv/**", "/tests/**"],
             mode="deny",
         ),
     ]
@@ -489,15 +496,30 @@ def _recursion_limit_error(feature: str, limit: int) -> ReleaseReport:
 
 
 def _stream_report_messages(chunk: Any) -> list[Any] | None:
-    """Извлекает список сообщений из чанка graph.stream (с учётом subgraphs)."""
+    """Извлекает список сообщений из чанка graph.stream (с учётом subgraphs).
+
+    LangGraph в режиме updates (stream_mode по умолчанию) отдаёт чанки,
+    ключами которых являются имена узлов графа (``model``, ``tools``,
+    ``SkillsMiddleware.before_agent`` и т.п.), а поле ``values`` отсутствует.
+    Поэтому собираем сообщения как из ``values.messages`` (если есть), так и
+    из node-обновлений вида ``{"messages": [...]}``. Без этого сбор сообщений
+    давал пустой список и отчёт превращался в «Пустой ответ агента».
+    """
     data = chunk[1] if isinstance(chunk, tuple) and len(chunk) == 2 else chunk
     if not isinstance(data, dict):
         return None
+    messages: list[Any] = []
     values = data.get("values")
-    if not isinstance(values, dict):
-        return None
-    messages = values.get("messages")
-    return list(messages) if isinstance(messages, list) else None
+    if isinstance(values, dict) and isinstance(values.get("messages"), list):
+        messages.extend(values["messages"])
+    for key, node_update in data.items():
+        if key == "values":
+            continue
+        if isinstance(node_update, dict) and isinstance(
+            node_update.get("messages"), list
+        ):
+            messages.extend(node_update["messages"])
+    return messages or None
 
 
 def _is_root_chunk(chunk: Any) -> bool:
@@ -507,14 +529,34 @@ def _is_root_chunk(chunk: Any) -> bool:
     return True
 
 
+def _has_message(msgs: list[Any], message: Any) -> bool:
+    """True, если сообщение уже есть в списке (по id, иначе по identity)."""
+    mid = getattr(message, "id", None)
+    if mid is not None:
+        return any(getattr(m, "id", None) == mid for m in msgs)
+    return message in msgs
+
+
 def _collect_stream_messages(chunk: Any, root: list[Any], any_msgs: list[Any]) -> None:
-    """Сохраняет сообщения из чанка, отдавая приоритет корневому графу."""
+    """Сохраняет сообщения из чанка, отдавая приоритет корневому графу.
+
+    В режиме updates каждый чанк несёт только НОВЫЕ сообщения (дельту), поэтому
+    накапливаем их через добавление (с дедупом по id), а не замену. Замена
+    (``any_msgs[:] = messages``) ломала захват: при возобновлении после human-gate
+    (GraphInterrupt → повторный stream) список перезатирался и вызов
+    ``submit_release_report`` из до-interrupt-фазы терялся → отчёт становился
+    «Пустой ответ агента»/Error.
+    """
     messages = _stream_report_messages(chunk)
-    if messages is None:
+    if not messages:
         return
-    any_msgs[:] = messages
+    for m in messages:
+        if not _has_message(any_msgs, m):
+            any_msgs.append(m)
     if _is_root_chunk(chunk):
-        root[:] = messages
+        for m in messages:
+            if not _has_message(root, m):
+                root.append(m)
 
 
 def _set_run_attributes(sp: Any, report: ReleaseReport | None, feature: str) -> None:
