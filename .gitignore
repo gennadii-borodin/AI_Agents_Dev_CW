@@ -32,3 +32,4 @@ Thumbs.db
 # Traces / large tool results
 *.jsonl
 large_tool_results/
+conversation_history/
