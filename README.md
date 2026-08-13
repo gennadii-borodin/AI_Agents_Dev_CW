@@ -17,6 +17,10 @@ OTUS, CW2). На входе — требования, тест-кейсы и с�
   LLM.
 - **Human-in-the-loop**: для `Go with risks` / `No-Go` граф ставится на паузу
   (`interrupt_on` + `PostgresSaver`) для подтверждения человеком.
+- **Graceful-обработка состояния БД**: если схема не создана, БД пуста или
+  недоступна, прогон не падает с сырым трейсом psycopg — возвращается понятный
+  отчёт/сообщение с инструкцией (`qa_agent init-db` / `qa_agent seed`); в
+  интерактивном режиме `review` может создать схему и наполнить БД сам.
 - **Метрики** (cost tracking), **retry/circuit breaker** на инструментах и
   **валидация вывода** (согласованность решения + запрещённые фразы).
 
@@ -57,7 +61,8 @@ qa_agent review online-store  # QA-review фичи -> reports/
 - `qa_agent seed [--requirements ...] [--test-cases ...] [--standards ...]` — сидинг БД.
 - `qa_agent review <feature> [--output DIR] [--no-cost]` — запуск QA-review и
   генерация `reports/<feature>.report.json` и `.report.md`. С флагом `--no-cost`
-  стоимость LLM-вызовов не считается.
+  стоимость LLM-вызовов не считается. Флаги `--init-db` / `--yes` (`-y`) /
+  `--no-input` управляют авто-инициализацией БД при её отсутствии.
 
 ## Пример отчёта (Markdown)
 

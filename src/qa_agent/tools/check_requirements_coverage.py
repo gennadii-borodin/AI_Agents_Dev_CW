@@ -3,7 +3,11 @@
 from sqlalchemy import Engine
 
 from qa_agent.config import get_settings
-from qa_agent.db.repository import fetch_requirements, fetch_test_cases
+from qa_agent.db.repository import (
+    classify_db_error,
+    fetch_requirements,
+    fetch_test_cases,
+)
 from qa_agent.db.schema import get_engine
 from qa_agent.models.requirements import Requirement
 from qa_agent.models.results import CoverageGap, CoverageResult, RequirementCoverage
@@ -140,7 +144,8 @@ def check_requirements_coverage(engine: Engine | None = None) -> CoverageResult:
         requirements = fetch_requirements(target)
         test_cases = fetch_test_cases(target)
     except Exception as exc:  # noqa: BLE001 — любой сбой БД -> структурированная ошибка
-        raise ToolError("coverage.db_error", str(exc)) from exc
+        _category, message = classify_db_error(exc)
+        raise ToolError("coverage.db_error", message) from exc
     if not requirements:
         raise ToolError("coverage.empty", "В базе нет требований для анализа покрытия.")
     return compute_coverage(requirements, test_cases, get_settings().weights_by_priority)

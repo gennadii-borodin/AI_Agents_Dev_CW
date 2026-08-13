@@ -4,7 +4,7 @@ import re
 
 from sqlalchemy import Engine
 
-from qa_agent.db.repository import fetch_test_cases
+from qa_agent.db.repository import classify_db_error, fetch_test_cases
 from qa_agent.db.schema import get_engine
 from qa_agent.models.results import DuplicateCandidate
 from qa_agent.models.test_cases import TestCase
@@ -103,5 +103,6 @@ def find_duplicate_cases(
         target = engine or get_engine()
         test_cases = fetch_test_cases(target)
     except Exception as exc:  # noqa: BLE001
-        raise ToolError("duplicates.db_error", str(exc)) from exc
+        _category, message = classify_db_error(exc)
+        raise ToolError("duplicates.db_error", message) from exc
     return find_duplicate_candidates(test_cases, threshold=threshold)

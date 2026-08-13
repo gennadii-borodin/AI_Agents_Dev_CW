@@ -76,13 +76,15 @@ def test_extract_report_plain_text_error() -> None:
 
 def test_validate_inputs_empty_db(monkeypatch: pytest.MonkeyPatch) -> None:
     """Branch 1: пустая БД → отчёт Error без вызова LLM."""
+    from qa_agent.db.repository import DataState
     from qa_agent.graph.review_graph import _validate_inputs
 
     monkeypatch.setattr(
         "qa_agent.graph.review_graph.get_engine", lambda: object()
     )
     monkeypatch.setattr(
-        "qa_agent.graph.review_graph.fetch_requirements", lambda engine: []
+        "qa_agent.graph.review_graph.check_data_availability",
+        lambda engine: DataState.EMPTY,
     )
     report = _validate_inputs("feature-x")
     assert report is not None
@@ -104,15 +106,16 @@ def test_validate_inputs_db_error(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_validate_inputs_ok(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Branch 1: наличие требований → раннего выхода нет."""
+    """Branch 1: готовая БД → раннего выхода нет."""
+    from qa_agent.db.repository import DataState
     from qa_agent.graph.review_graph import _validate_inputs
 
     monkeypatch.setattr(
         "qa_agent.graph.review_graph.get_engine", lambda: object()
     )
     monkeypatch.setattr(
-        "qa_agent.graph.review_graph.fetch_requirements",
-        lambda engine: [object()],
+        "qa_agent.graph.review_graph.check_data_availability",
+        lambda engine: DataState.READY,
     )
     assert _validate_inputs("feature-x") is None
 
@@ -260,6 +263,83 @@ def test_extract_report_tool_call_priority_over_text() -> None:
     result = _extract_report({"messages": [text_msg, tool_msg]})
     assert result.decision is ReleaseDecision.GO
     assert result.rationale == "ok"
+
+
+def test_validate_inputs_ready(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Готовая БД (READY) не даёт раннего выхода."""
+    from qa_agent.db.repository import DataState
+    from qa_agent.graph.review_graph import _validate_inputs
+
+    monkeypatch.setattr("qa_agent.graph.review_graph.get_engine", lambda: object())
+    monkeypatch.setattr(
+        "qa_agent.graph.review_graph.check_data_availability",
+        lambda engine: DataState.READY,
+    )
+    assert _validate_inputs("f") is None
+
+
+def test_validate_inputs_schema_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Отсутствие схемы -> ERROR с инструкцией init-db и без сырого SQL."""
+    from qa_agent.db.repository import DataState
+    from qa_agent.graph.review_graph import _validate_inputs
+
+    monkeypatch.setattr("qa_agent.graph.review_graph.get_engine", lambda: object())
+    monkeypatch.setattr(
+        "qa_agent.graph.review_graph.check_data_availability",
+        lambda engine: DataState.SCHEMA_MISSING,
+    )
+    report = _validate_inputs("f")
+    assert report is not None
+    assert report.decision is ReleaseDecision.ERROR
+    assert "init-db" in report.rationale
+    assert "SELECT" not in report.rationale
+
+
+def test_validate_inputs_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Пустая БД -> ERROR с указанием seed."""
+    from qa_agent.db.repository import DataState
+    from qa_agent.graph.review_graph import _validate_inputs
+
+    monkeypatch.setattr("qa_agent.graph.review_graph.get_engine", lambda: object())
+    monkeypatch.setattr(
+        "qa_agent.graph.review_graph.check_data_availability",
+        lambda engine: DataState.EMPTY,
+    )
+    report = _validate_inputs("f")
+    assert report is not None
+    assert "seed" in report.rationale.lower()
+
+
+def test_validate_inputs_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """БД недоступна -> ERROR с понятным сообщением."""
+    from qa_agent.db.repository import DataState
+    from qa_agent.graph.review_graph import _validate_inputs
+
+    monkeypatch.setattr("qa_agent.graph.review_graph.get_engine", lambda: object())
+    monkeypatch.setattr(
+        "qa_agent.graph.review_graph.check_data_availability",
+        lambda engine: DataState.UNAVAILABLE,
+    )
+    report = _validate_inputs("f")
+    assert report is not None
+    assert "недоступна" in report.rationale.lower()
+
+
+def test_validate_inputs_db_error_classified(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Сырая ошибка БД классифицируется без утечки SQL-трейса."""
+    from sqlalchemy.exc import ProgrammingError
+
+    from qa_agent.graph.review_graph import _validate_inputs
+
+    def _boom() -> object:
+        raise ProgrammingError('relation "requirements" does not exist', None, None)
+
+    monkeypatch.setattr("qa_agent.graph.review_graph.get_engine", _boom)
+    report = _validate_inputs("f")
+    assert report is not None
+    assert report.decision is ReleaseDecision.ERROR
+    assert "init-db" in report.rationale
+    assert "SELECT" not in report.rationale
 
 
 def test_run_review_wires_budget_from_settings(

@@ -1,8 +1,11 @@
 """Репозиторий: загрузка и чтение данных в PostgreSQL."""
 
-from sqlalchemy import func, insert, select
+from enum import Enum
+
+from sqlalchemy import func, insert, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import OperationalError, ProgrammingError
 
 from qa_agent.db.schema import qa_rule_chunks, requirement_docs, requirements, test_cases
 from qa_agent.models.requirements import Requirement
@@ -286,3 +289,68 @@ def fetch_requirement_docs(
         result = [(row[0], row[1], row[2], float(row[3])) for row in rows]
         sp.set_attribute("db.rows", len(result))
         return result
+
+
+class DataState(str, Enum):
+    """Состояние готовности БД к прогону QA-review."""
+
+    READY = "ready"
+    EMPTY = "empty"
+    SCHEMA_MISSING = "schema_missing"
+    UNAVAILABLE = "unavailable"
+
+
+def is_undefined_table(exc: BaseException) -> bool:
+    """True, если ошибка — отсутствие таблицы (UndefinedTable/ProgrammingError)."""
+    if isinstance(exc, ProgrammingError):
+        msg = str(exc).lower()
+        return "does not exist" in msg or "undefined table" in msg
+    try:
+        from psycopg.errors import UndefinedTable
+    except Exception:  # noqa: BLE001 — psycopg может отсутствовать в тестах
+        return False
+    return isinstance(exc, UndefinedTable)
+
+
+def classify_db_error(exc: BaseException) -> tuple[str, str]:
+    """Возвращает (категория, читаемое сообщение) для ошибки БД без сырого SQL.
+
+    Используется и в ветке валидации входа, и в инструментах, чтобы пользователь
+    и агент получали понятную инструкцию, а не трейс psycopg.
+    """
+    if is_undefined_table(exc):
+        return (
+            "SCHEMA_MISSING",
+            "База не инициализирована: выполните `qa_agent init-db` "
+            "(при необходимости — `qa_agent seed`).",
+        )
+    if isinstance(exc, OperationalError):
+        return (
+            "DB_UNAVAILABLE",
+            "БД недоступна: проверьте DATABASE_URL и что PostgreSQL запущен.",
+        )
+    return ("DB_ERROR", "Ошибка чтения данных из БД. Проверьте подключение и схему.")
+
+
+def check_data_availability(engine: Engine) -> DataState:
+    """Проверяет готовность БД без запуска агента.
+
+    Возвращает READY (таблицы есть и есть требования), EMPTY (таблицы есть,
+    требований нет), SCHEMA_MISSING (таблиц нет) или UNAVAILABLE (нет подключения).
+    """
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1 FROM requirements LIMIT 1"))
+    except Exception as exc:  # noqa: BLE001 — любая ошибка подключения/схемы
+        if is_undefined_table(exc):
+            return DataState.SCHEMA_MISSING
+        if isinstance(exc, OperationalError):
+            return DataState.UNAVAILABLE
+        return DataState.UNAVAILABLE
+    try:
+        counts = count_rows(engine)
+    except Exception:  # noqa: BLE001 — счётчик не критичен для классификации
+        return DataState.EMPTY
+    if counts.get("requirements", 0) == 0:
+        return DataState.EMPTY
+    return DataState.READY

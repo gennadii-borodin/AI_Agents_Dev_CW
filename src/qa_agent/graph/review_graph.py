@@ -26,7 +26,11 @@ from langgraph.errors import GraphInterrupt
 
 from qa_agent.agents import SUPERVISOR_SYSTEM_PROMPT, build_subagents
 from qa_agent.config import PROJECT_ROOT, get_settings
-from qa_agent.db.repository import fetch_requirements
+from qa_agent.db.repository import (
+    DataState,
+    check_data_availability,
+    classify_db_error,
+)
 from qa_agent.db.schema import get_engine
 from qa_agent.evaluation.metrics import (
     CostTracker,
@@ -130,23 +134,36 @@ def _coerce_report(value: object) -> ReleaseReport | None:
 
 @traced("qa_review.validate_inputs")
 def _validate_inputs(feature: str) -> ReleaseReport | None:
-    """Branch 1: ранний выход при отсутствии/пустоте входных данных."""
+    """Branch 1: ранний выход при проблемах с БД/данными (graceful, без сырых трейсов)."""
     try:
         engine = get_engine()
-        requirements = fetch_requirements(engine)
+        state = check_data_availability(engine)
     except Exception as exc:  # noqa: BLE001
+        _category, message = classify_db_error(exc)
         return ReleaseReport(
             feature=feature,
             decision=ReleaseDecision.ERROR,
-            rationale=f"Не удалось прочитать входные данные: {exc}",
+            rationale=message,
         )
-    if not requirements:
-        return ReleaseReport(
-            feature=feature,
-            decision=ReleaseDecision.ERROR,
-            rationale="База пуста: нет требований для анализа.",
-        )
-    return None
+    if state is DataState.READY:
+        return None
+    messages = {
+        DataState.SCHEMA_MISSING: (
+            "База не инициализирована: выполните `qa_agent init-db` "
+            "(и при необходимости `qa_agent seed`)."
+        ),
+        DataState.EMPTY: (
+            "База пуста: нет требований для анализа (выполните `qa_agent seed`)."
+        ),
+        DataState.UNAVAILABLE: (
+            "БД недоступна: проверьте DATABASE_URL и что PostgreSQL запущен."
+        ),
+    }
+    return ReleaseReport(
+        feature=feature,
+        decision=ReleaseDecision.ERROR,
+        rationale=messages.get(state, "Неизвестное состояние базы данных."),
+    )
 
 
 @traced("qa_review.run_review")

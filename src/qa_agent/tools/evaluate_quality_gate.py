@@ -2,7 +2,7 @@
 
 import re
 
-from qa_agent.db.repository import fetch_test_cases
+from qa_agent.db.repository import classify_db_error, fetch_test_cases
 from qa_agent.db.schema import get_engine
 from qa_agent.models.results import QualityGateCheck, QualityGateResult
 from qa_agent.models.test_cases import TestCase
@@ -81,7 +81,8 @@ def evaluate_quality_gate(test_cases: list[TestCase] | None = None) -> QualityGa
         try:
             test_cases = fetch_test_cases(get_engine())
         except Exception as exc:  # noqa: BLE001
-            raise ToolError("gate.db_error", str(exc)) from exc
+            _category, message = classify_db_error(exc)
+            raise ToolError("gate.db_error", message) from exc
 
     checks = [evaluate_test_case(tc) for tc in test_cases]
     passed = sum(1 for c in checks if not c.issues)

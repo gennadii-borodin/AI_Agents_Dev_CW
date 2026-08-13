@@ -41,6 +41,17 @@ def _stub_tracing(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
     return calls
 
 
+def _stub_preflight_ready(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Говорит префлайту, что БД готова (без реальных подключений)."""
+    from qa_agent.db.repository import DataState
+
+    monkeypatch.setattr(
+        "qa_agent.db.repository.check_data_availability",
+        lambda engine: DataState.READY,
+    )
+    monkeypatch.setattr("qa_agent.db.schema.get_engine", lambda *a: object())
+
+
 def _sample_report(feature: str) -> ReleaseReport:
     return ReleaseReport(
         feature=feature,
@@ -66,6 +77,7 @@ def test_review_writes_reports(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
         lambda feature, cost_tracker=None: _sample_report(feature),
     )
     trace_calls = _stub_tracing(monkeypatch)
+    _stub_preflight_ready(monkeypatch)
     _stub_session(monkeypatch)
 
     result = runner.invoke(app, ["review", "payment-refund", "--output", str(tmp_path)])
@@ -92,9 +104,76 @@ def test_review_branch1_error_still_writes(
         lambda feature, cost_tracker=None: error_report,
     )
     _stub_tracing(monkeypatch)
+    _stub_preflight_ready(monkeypatch)
     _stub_session(monkeypatch)
 
     result = runner.invoke(app, ["review", "x", "--output", str(tmp_path), "--no-cost"])
     assert result.exit_code == 0, result.output
     assert "Error" in result.output
     assert (tmp_path / f"x.{_FIXED_SESSION_ID}.report.json").exists()
+
+
+def test_review_preflight_inits_when_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """При отсутствии схемы и --yes прогон инициализирует БД и продолжается."""
+    from qa_agent.db.repository import DataState
+
+    calls = {"init": 0, "seed": 0}
+
+    def _fake_init(*_a: object, **_k: object) -> None:
+        calls["init"] += 1
+
+    def _fake_seed(*_a: object, **_k: object) -> None:
+        calls["seed"] += 1
+
+    monkeypatch.setattr("qa_agent.db.schema.init_schema", _fake_init)
+    monkeypatch.setattr("qa_agent.data.seed.seed_all", _fake_seed)
+    monkeypatch.setattr(
+        "qa_agent.db.repository.check_data_availability",
+        lambda engine: DataState.SCHEMA_MISSING,
+    )
+    monkeypatch.setattr("qa_agent.db.schema.get_engine", lambda *a: object())
+    monkeypatch.setattr(
+        "qa_agent.graph.review_graph.run_review",
+        lambda feature, cost_tracker=None: _sample_report(feature),
+    )
+    _stub_tracing(monkeypatch)
+    _stub_session(monkeypatch)
+
+    result = runner.invoke(
+        app, ["review", "payment-refund", "--output", str(tmp_path), "--yes", "--no-cost"]
+    )
+    assert result.exit_code == 0, result.output
+    assert calls["init"] == 1
+    assert calls["seed"] == 1
+    assert "Go with risks" in result.output
+
+
+def test_review_preflight_aborts_when_missing_and_no_input(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Без согласия на инфраструктуру прогон отменяется с кодом 2 (без мутаций БД)."""
+    from qa_agent.db.repository import DataState
+
+    calls = {"init": 0, "seed": 0}
+    monkeypatch.setattr(
+        "qa_agent.db.schema.init_schema", lambda *a: calls.__setitem__("init", 1)
+    )
+    monkeypatch.setattr(
+        "qa_agent.data.seed.seed_all", lambda *a: calls.__setitem__("seed", 1)
+    )
+    monkeypatch.setattr(
+        "qa_agent.db.repository.check_data_availability",
+        lambda engine: DataState.SCHEMA_MISSING,
+    )
+    monkeypatch.setattr("qa_agent.db.schema.get_engine", lambda *a: object())
+    _stub_tracing(monkeypatch)
+    _stub_session(monkeypatch)
+
+    result = runner.invoke(
+        app, ["review", "x", "--output", str(tmp_path), "--no-input", "--no-cost"]
+    )
+    assert result.exit_code == 2
+    assert calls["init"] == 0
+    assert calls["seed"] == 0

@@ -1,5 +1,7 @@
 """CLI QA Review Agent (Typer)."""
 
+import sys
+
 import typer
 
 from qa_agent import __version__
@@ -60,17 +62,29 @@ def review(
     feature: str = typer.Argument(..., help="Имя фичи для релизного отчёта"),
     output: str | None = typer.Option(None, help="Каталог для отчётов"),
     no_cost: bool = typer.Option(False, "--no-cost", help="Не считать стоимость LLM-вызовов"),
+    init_db: bool = typer.Option(
+        False, "--init-db", help="Создать схему БД перед прогоном, если её нет"
+    ),
+    yes: bool = typer.Option(
+        False, "--yes", "-y", help="Не спрашивать, автоматически инициализировать БД"
+    ),
+    no_input: bool = typer.Option(
+        False,
+        "--no-input",
+        help="Неинтерактивный режим: при отсутствии БД завершить с ошибкой",
+    ),
 ) -> None:
     """Запустить полный QA-review и сформировать release quality report."""
     from qa_agent.evaluation.metrics import CostTracker
     from qa_agent.graph.review_graph import run_review
     from qa_agent.reporting import write_report
     from qa_agent.tracing import setup_tracing
-
-    setup_tracing()
-    tracker = None if no_cost else CostTracker()
     from qa_agent.tracing.session import session_scope
 
+    setup_tracing()
+    _preflight_db(init_db=init_db, yes=yes, no_input=no_input)
+
+    tracker = None if no_cost else CostTracker()
     with session_scope(feature) as session_id:
         report = run_review(feature=feature, cost_tracker=tracker)
     json_path, md_path = write_report(
@@ -86,6 +100,54 @@ def review(
             f"Метрики: вызовов={cost.calls}, токенов={cost.total_tokens}, "
             f"стоимость~${cost.cost_usd:.4f}"
         )
+
+
+def _preflight_db(*, init_db: bool, yes: bool, no_input: bool) -> None:
+    """Префлайт: проверяет готовность БД и при необходимости инициализирует её.
+
+    Не запускает агента, если БД недоступна/не инициализирована и пользователь
+    не согласился на авто-инит (безопасно для неинтерактивных сред).
+    """
+    from qa_agent.data.seed import seed_all
+    from qa_agent.db.repository import DataState, check_data_availability
+    from qa_agent.db.schema import get_engine, init_schema
+
+    try:
+        engine = get_engine()
+        state = check_data_availability(engine)
+    except Exception:  # noqa: BLE001 — любая ошибка подключения трактуется как недоступность
+        state = DataState.UNAVAILABLE
+
+    if state is DataState.READY:
+        return
+
+    labels = {
+        DataState.SCHEMA_MISSING: "База не инициализирована (нет таблиц).",
+        DataState.EMPTY: "База пуста (нет требований).",
+        DataState.UNAVAILABLE: "БД недоступна.",
+    }
+    typer.echo(f"[preflight] {labels.get(state, 'Состояние БД неизвестно.')}")
+
+    should_init = init_db or yes
+    if not should_init and not no_input and sys.stdin.isatty():
+        should_init = typer.confirm(
+            "Создать схему БД (init-db) и выполнить seed сейчас?"
+        )
+    if not should_init:
+        typer.echo(
+            "Прогон отменён. Подготовьте БД командами:\n"
+            "  qa_agent init-db\n  qa_agent seed",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    typer.echo("[preflight] Создание схемы БД (init-db)...")
+    init_schema()
+    typer.echo("[preflight] Наполнение БД (seed)...")
+    try:
+        seed_all()
+    except Exception as exc:  # noqa: BLE001 — seed не критичен для продолжения
+        typer.echo(f"[preflight] Seed не выполнен: {exc}.", err=True)
 
 
 if __name__ == "__main__":

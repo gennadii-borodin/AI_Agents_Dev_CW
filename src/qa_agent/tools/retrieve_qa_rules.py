@@ -2,7 +2,7 @@
 
 from sqlalchemy import Engine
 
-from qa_agent.db.repository import fetch_rule_chunks
+from qa_agent.db.repository import classify_db_error, fetch_rule_chunks
 from qa_agent.db.schema import get_engine
 from qa_agent.llm.embeddings import EmbeddingsClient
 from qa_agent.llm.router import get_embeddings
@@ -54,7 +54,8 @@ def retrieve_qa_rules(
     try:
         rows = fetch_rule_chunks(target, vector, top_k)
     except Exception as exc:  # noqa: BLE001
-        raise ToolError("rules.db_error", str(exc)) from exc
+        _category, message = classify_db_error(exc)
+        raise ToolError("rules.db_error", message) from exc
     matches = [
         RuleMatch(chunk_id=chunk_id, section=section, content=content, score=round(score, 4))
         for chunk_id, section, content, score in rows
