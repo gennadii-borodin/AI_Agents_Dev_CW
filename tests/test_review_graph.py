@@ -565,3 +565,11 @@ def test_run_review_generates_unique_thread_id_per_run(
     assert len(captured) == 2
     assert captured[0] != captured[1]
     assert captured[0].startswith("feature-x:")
+
+
+def test_ask_human_uses_forced_decision() -> None:
+    """_ask_human возвращает принудительный decision без обращения к stdin."""
+    from qa_agent.graph.review_graph import _ask_human
+
+    assert _ask_human("feature-x", "да") == "да"
+    assert _ask_human("feature-x", "нет") == "нет"

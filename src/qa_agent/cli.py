@@ -1,6 +1,7 @@
 """CLI QA Review Agent (Typer)."""
 
 import sys
+import uuid
 
 import typer
 
@@ -71,7 +72,13 @@ def review(
     no_input: bool = typer.Option(
         False,
         "--no-input",
-        help="Неинтерактивный режим: при отсутствии БД завершить с ошибкой",
+        help="Неинтерактивный режим: без БД/подтверждения человека завершить с ошибкой",
+    ),
+    approve: bool = typer.Option(
+        False, "--approve", help="Автоматически подтвердить human-gate (ответ «да»)"
+    ),
+    reject: bool = typer.Option(
+        False, "--reject", help="Автоматически отклонить human-gate (ответ «нет»)"
     ),
 ) -> None:
     """Запустить полный QA-review и сформировать release quality report."""
@@ -81,16 +88,24 @@ def review(
     from qa_agent.tracing import setup_tracing
     from qa_agent.tracing.session import session_scope
 
+    human_decision = _resolve_human_decision(approve=approve, reject=reject, no_input=no_input)
     setup_tracing()
     _preflight_db(init_db=init_db, yes=yes, no_input=no_input)
 
+    thread_id = f"{feature}:{uuid.uuid4().hex[:8]}"
     tracker = None if no_cost else CostTracker()
-    with session_scope(feature) as session_id:
-        report = run_review(feature=feature, cost_tracker=tracker)
+    with session_scope(thread_id) as session_id:
+        report = run_review(
+            feature=feature,
+            cost_tracker=tracker,
+            thread_id=thread_id,
+            human_decision=human_decision,
+        )
     json_path, md_path = write_report(
         report, output_dir=output, session_id=session_id
     )
 
+    typer.echo(f"thread_id прогона: {thread_id}")
     typer.echo(f"Решение: {report.decision.value}")
     typer.echo(f"Отчёт (JSON): {json_path}")
     typer.echo(f"Отчёт (MD):   {md_path}")
@@ -100,6 +115,86 @@ def review(
             f"Метрики: вызовов={cost.calls}, токенов={cost.total_tokens}, "
             f"стоимость~${cost.cost_usd:.4f}"
         )
+
+
+@app.command()
+def resume(
+    thread_id: str = typer.Argument(
+        ..., help="thread_id прерванного прогона (из вывода `qa_agent review`)"
+    ),
+    output: str | None = typer.Option(None, help="Каталог для отчётов"),
+    no_cost: bool = typer.Option(False, "--no-cost", help="Не считать стоимость LLM-вызовов"),
+    init_db: bool = typer.Option(
+        False, "--init-db", help="Создать схему БД перед прогоном, если её нет"
+    ),
+    yes: bool = typer.Option(
+        False, "--yes", "-y", help="Не спрашивать, автоматически инициализировать БД"
+    ),
+    no_input: bool = typer.Option(
+        False,
+        "--no-input",
+        help="Неинтерактивный режим: без БД/подтверждения человека завершить с ошибкой",
+    ),
+    approve: bool = typer.Option(
+        False, "--approve", help="Автоматически подтвердить human-gate (ответ «да»)"
+    ),
+    reject: bool = typer.Option(
+        False, "--reject", help="Автоматически отклонить human-gate (ответ «нет»)"
+    ),
+) -> None:
+    """Продолжить прерванный прогон из чекпоинта (human-gate) по thread_id."""
+    from qa_agent.evaluation.metrics import CostTracker
+    from qa_agent.graph.review_graph import run_review
+    from qa_agent.reporting import write_report
+    from qa_agent.tracing import setup_tracing
+    from qa_agent.tracing.session import session_scope
+
+    human_decision = _resolve_human_decision(approve=approve, reject=reject, no_input=no_input)
+    feature = thread_id.split(":", 1)[0]
+    setup_tracing()
+    _preflight_db(init_db=init_db, yes=yes, no_input=no_input)
+
+    tracker = None if no_cost else CostTracker()
+    with session_scope(thread_id) as session_id:
+        report = run_review(
+            feature=feature,
+            cost_tracker=tracker,
+            thread_id=thread_id,
+            resume=True,
+            human_decision=human_decision,
+        )
+    json_path, md_path = write_report(
+        report, output_dir=output, session_id=session_id
+    )
+
+    typer.echo(f"Продолжение прогона thread_id={thread_id}")
+    typer.echo(f"Решение: {report.decision.value}")
+    typer.echo(f"Отчёт (JSON): {json_path}")
+    typer.echo(f"Отчёт (MD):   {md_path}")
+    if tracker is not None:
+        cost = tracker.snapshot()
+        typer.echo(
+            f"Метрики: вызовов={cost.calls}, токенов={cost.total_tokens}, "
+            f"стоимость~${cost.cost_usd:.4f}"
+        )
+
+
+def _resolve_human_decision(
+    *, approve: bool, reject: bool, no_input: bool
+) -> str | None:
+    """Сводит флаги human-gate к принудительному ответу или интерактивному режиму.
+
+    --approve → «да», --reject → «нет». Если ни то ни другое, но --no-input —
+    возвращает «нет» (неинтерактивный режим без подтверждения). Иначе None
+    (интерактивный ввод через stdin).
+    """
+    if approve:
+        return "да"
+    if reject:
+        return "нет"
+    if no_input:
+        return "нет"
+    return None
 
 
 def _preflight_db(*, init_db: bool, yes: bool, no_input: bool) -> None:

@@ -74,7 +74,7 @@ def test_review_writes_reports(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
     """Команда review формирует JSON и Markdown и печатает решение/метрики."""
     monkeypatch.setattr(
         "qa_agent.graph.review_graph.run_review",
-        lambda feature, cost_tracker=None: _sample_report(feature),
+        lambda feature, cost_tracker=None, **kwargs: _sample_report(feature),
     )
     trace_calls = _stub_tracing(monkeypatch)
     _stub_preflight_ready(monkeypatch)
@@ -101,7 +101,7 @@ def test_review_branch1_error_still_writes(
     )
     monkeypatch.setattr(
         "qa_agent.graph.review_graph.run_review",
-        lambda feature, cost_tracker=None: error_report,
+        lambda feature, cost_tracker=None, **kwargs: error_report,
     )
     _stub_tracing(monkeypatch)
     _stub_preflight_ready(monkeypatch)
@@ -136,7 +136,7 @@ def test_review_preflight_inits_when_missing(
     monkeypatch.setattr("qa_agent.db.schema.get_engine", lambda *a: object())
     monkeypatch.setattr(
         "qa_agent.graph.review_graph.run_review",
-        lambda feature, cost_tracker=None: _sample_report(feature),
+        lambda feature, cost_tracker=None, **kwargs: _sample_report(feature),
     )
     _stub_tracing(monkeypatch)
     _stub_session(monkeypatch)
@@ -177,3 +177,81 @@ def test_review_preflight_aborts_when_missing_and_no_input(
     assert result.exit_code == 2
     assert calls["init"] == 0
     assert calls["seed"] == 0
+
+
+def test_review_prints_thread_id(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Команда review печатает thread_id прогона для последующего resume."""
+    monkeypatch.setattr(
+        "qa_agent.graph.review_graph.run_review",
+        lambda feature, cost_tracker=None, **kwargs: _sample_report(feature),
+    )
+    _stub_tracing(monkeypatch)
+    _stub_preflight_ready(monkeypatch)
+    _stub_session(monkeypatch)
+
+    result = runner.invoke(
+        app, ["review", "payment-refund", "--output", str(tmp_path), "--no-cost"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "thread_id прогона:" in result.output
+
+
+def test_review_approve_passes_human_decision(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Флаг --approve пробрасывает human_decision='да' в run_review."""
+    captured: dict[str, object] = {}
+
+    def _fake(feature: str, cost_tracker: object = None, **kwargs: object) -> ReleaseReport:
+        captured.update(kwargs)
+        return _sample_report(feature)
+
+    monkeypatch.setattr("qa_agent.graph.review_graph.run_review", _fake)
+    _stub_tracing(monkeypatch)
+    _stub_preflight_ready(monkeypatch)
+    _stub_session(monkeypatch)
+
+    result = runner.invoke(
+        app,
+        ["review", "f", "--output", str(tmp_path), "--no-cost", "--approve"],
+    )
+    assert result.exit_code == 0, result.output
+    assert captured.get("human_decision") == "да"
+
+
+def test_resume_invokes_run_review_with_resume(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Команда resume вызывает run_review(resume=True) с тем же thread_id."""
+    captured: dict[str, object] = {}
+
+    def _fake(feature: str, cost_tracker: object = None, **kwargs: object) -> ReleaseReport:
+        captured["feature"] = feature
+        captured.update(kwargs)
+        return _sample_report(feature)
+
+    monkeypatch.setattr("qa_agent.graph.review_graph.run_review", _fake)
+    _stub_tracing(monkeypatch)
+    _stub_preflight_ready(monkeypatch)
+    _stub_session(monkeypatch)
+
+    result = runner.invoke(
+        app,
+        ["resume", "payment-refund:abc123", "--output", str(tmp_path), "--no-cost"],
+    )
+    assert result.exit_code == 0, result.output
+    assert captured.get("resume") is True
+    assert captured.get("thread_id") == "payment-refund:abc123"
+    assert captured.get("feature") == "payment-refund"
+    assert "Продолжение прогона" in result.output
+
+
+def test_resolve_human_decision() -> None:
+    """_resolve_human_decision сводит флаги к ответу или интерактивному режиму."""
+    from qa_agent.cli import _resolve_human_decision
+
+    assert _resolve_human_decision(approve=True, reject=False, no_input=False) == "да"
+    assert _resolve_human_decision(approve=False, reject=True, no_input=False) == "нет"
+    assert _resolve_human_decision(approve=False, reject=False, no_input=True) == "нет"
+    assert _resolve_human_decision(approve=False, reject=False, no_input=False) is None
+
