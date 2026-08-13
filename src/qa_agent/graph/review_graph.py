@@ -11,6 +11,8 @@ import json
 import logging
 import re
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from deepagents import (
@@ -86,6 +88,46 @@ def _db_dsn() -> str | None:
         return get_settings().database_url.replace("+psycopg", "")
     except Exception:  # noqa: BLE001
         return None
+
+
+@contextmanager
+def open_checkpointer() -> Iterator[Any]:
+    """Открывает PostgresSaver (с serde для ReleaseReport) как context manager.
+
+    При недоступности БД (нет DSN или ошибка подключения/setup) yield'ит None,
+    логируя предупреждение. Соединение закрывается при выходе из блока.
+    Используется командами инспекции чекпоинтов CLI.
+    """
+    dsn = _db_dsn()
+    if dsn is None:
+        yield None
+        return
+    try:
+        from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+        from psycopg import Connection
+        from psycopg.rows import dict_row
+
+        serde = JsonPlusSerializer(
+            allowed_msgpack_modules={
+                ("qa_agent.models.report", "ReleaseReport"),
+                ("qa_agent.models.report", "ReleaseDecision"),
+            }
+        )
+        conn = Connection.connect(
+            dsn, autocommit=True, prepare_threshold=0, row_factory=dict_row
+        )
+    except Exception:  # noqa: BLE001 — БД недоступна
+        logger.warning(
+            "Checkpointer (Postgres) недоступен, инспекция чекпоинтов невозможна."
+        )
+        yield None
+        return
+    try:
+        saver = PostgresSaver(conn, serde=serde)
+        saver.setup()
+        yield saver
+    finally:
+        conn.close()
 
 
 def create_review_graph(

@@ -255,3 +255,99 @@ def test_resolve_human_decision() -> None:
     assert _resolve_human_decision(approve=False, reject=False, no_input=True) == "нет"
     assert _resolve_human_decision(approve=False, reject=False, no_input=False) is None
 
+
+class _FakeCheckpointTuple:
+    """Минимальная подделка CheckpointTuple для тестов инспекции чекпоинтов."""
+
+    def __init__(
+        self,
+        thread_id: str,
+        ts: str,
+        checkpoint_id: str = "cp1",
+        messages: list[object] | None = None,
+    ) -> None:
+        self.config = {
+            "configurable": {"thread_id": thread_id, "checkpoint_id": checkpoint_id}
+        }
+        self.checkpoint = {"ts": ts, "channel_values": {"messages": messages or []}}
+
+
+class _FakeSaver:
+    """Подделка checkpointer с фильтрующим list()."""
+
+    def __init__(self, tuples: list[_FakeCheckpointTuple]) -> None:
+        self._tuples = tuples
+
+    def list(self, config: dict | None = None) -> object:
+        if config is None:
+            return iter(self._tuples)
+        tid = config["configurable"]["thread_id"]
+        return iter(
+            t for t in self._tuples if t.config["configurable"]["thread_id"] == tid
+        )
+
+
+def _fake_open_checkpointer_cm(saver: object) -> object:
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _cm() -> object:
+        yield saver
+
+    return _cm()
+
+
+def test_threads_list_prints_threads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """threads list группирует чекпоинты по thread_id и печатает шаги/время."""
+    tuples = [
+        _FakeCheckpointTuple("feature-a:abc", "2024-01-01T00:00:00"),
+        _FakeCheckpointTuple("feature-a:abc", "2024-01-01T00:01:00"),
+        _FakeCheckpointTuple("feature-b:def", "2024-01-02T00:00:00"),
+    ]
+    saver = _FakeSaver(tuples)
+    monkeypatch.setattr(
+        "qa_agent.graph.review_graph.open_checkpointer",
+        lambda: _fake_open_checkpointer_cm(saver),
+    )
+
+    result = runner.invoke(app, ["threads", "list"])
+    assert result.exit_code == 0, result.output
+    assert "feature-a:abc" in result.output
+    assert "feature-b:def" in result.output
+    assert "шагов=2" in result.output
+
+
+def test_threads_show_prints_details(monkeypatch: pytest.MonkeyPatch) -> None:
+    """threads show печатает детали прогона и последнее сообщение."""
+    tuples = [
+        _FakeCheckpointTuple(
+            "feature-a:abc",
+            "2024-01-01T00:01:00",
+            checkpoint_id="cp9",
+            messages=["промежуточное", "итоговый отчёт готов"],
+        )
+    ]
+    saver = _FakeSaver(tuples)
+    monkeypatch.setattr(
+        "qa_agent.graph.review_graph.open_checkpointer",
+        lambda: _fake_open_checkpointer_cm(saver),
+    )
+
+    result = runner.invoke(app, ["threads", "show", "feature-a:abc"])
+    assert result.exit_code == 0, result.output
+    assert "feature-a:abc" in result.output
+    assert "cp9" in result.output
+    assert "итоговый отчёт готов" in result.output
+
+
+def test_threads_unavailable_exits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """При недоступном checkpointer команды threads завершаются с кодом 1."""
+    monkeypatch.setattr(
+        "qa_agent.graph.review_graph.open_checkpointer",
+        lambda: _fake_open_checkpointer_cm(None),
+    )
+
+    result = runner.invoke(app, ["threads", "list"])
+    assert result.exit_code == 1
+    assert "недоступен" in result.output.lower()
+

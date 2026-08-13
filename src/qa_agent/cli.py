@@ -2,6 +2,8 @@
 
 import sys
 import uuid
+from dataclasses import dataclass
+from typing import Any
 
 import typer
 
@@ -243,6 +245,84 @@ def _preflight_db(*, init_db: bool, yes: bool, no_input: bool) -> None:
         seed_all()
     except Exception as exc:  # noqa: BLE001 — seed не критичен для продолжения
         typer.echo(f"[preflight] Seed не выполнен: {exc}.", err=True)
+
+
+threads_app = typer.Typer(help="Инспекция чекпоинтов (сохранённых прогонов).")
+app.add_typer(threads_app, name="threads")
+
+
+@dataclass
+class _ThreadInfo:
+    """Сводка по одному сохранённому прогону (thread)."""
+
+    steps: int = 0
+    updated: str | None = None
+
+
+@threads_app.command("list")
+def threads_list() -> None:
+    """Показать все сохранённые прогоны (thread_id, число шагов, время обновления)."""
+    from qa_agent.graph.review_graph import open_checkpointer
+
+    with open_checkpointer() as saver:
+        if saver is None:
+            typer.echo("Checkpointer недоступен (БД офлайн или не настроена).", err=True)
+            raise typer.Exit(code=1)
+        threads: dict[str, _ThreadInfo] = {}
+        for t in saver.list():
+            tid = t.config["configurable"]["thread_id"]
+            ts = t.checkpoint.get("ts")
+            info = threads.setdefault(tid, _ThreadInfo())
+            info.steps += 1
+            if ts and (info.updated is None or ts > info.updated):
+                info.updated = ts
+        if not threads:
+            typer.echo("Нет сохранённых прогонов (чекпоинтов).")
+            return
+        for tid, info in threads.items():
+            typer.echo(f"{tid}\tшагов={info.steps}\tобновлён={info.updated}")
+
+
+@threads_app.command("show")
+def threads_show(
+    thread_id: str = typer.Argument(..., help="thread_id прогона для просмотра"),
+) -> None:
+    """Показать детали прогона по thread_id (последний чекпоинт)."""
+    from qa_agent.graph.review_graph import open_checkpointer
+
+    with open_checkpointer() as saver:
+        if saver is None:
+            typer.echo("Checkpointer недоступен (БД офлайн или не настроена).", err=True)
+            raise typer.Exit(code=1)
+        tuples = list(saver.list({"configurable": {"thread_id": thread_id}}))
+        if not tuples:
+            typer.echo(f"Чекпоинты для thread_id={thread_id} не найдены.", err=True)
+            raise typer.Exit(code=1)
+        latest = tuples[-1]
+        configurable = latest.config.get("configurable", {})
+        typer.echo(f"thread_id:   {thread_id}")
+        typer.echo(f"checkpoint:  {configurable.get('checkpoint_id')}")
+        typer.echo(f"обновлён:   {latest.checkpoint.get('ts')}")
+        typer.echo(f"шагов:      {len(tuples)}")
+        _echo_last_message(latest)
+
+
+def _echo_last_message(tuple_: Any) -> None:
+    """Best-effort: печатает последнее сообщение прогона из чекпоинта."""
+    try:
+        values = tuple_.checkpoint.get("channel_values", {})
+        messages = values.get("messages")
+        if not isinstance(messages, list) or not messages:
+            return
+        last = messages[-1]
+        text = getattr(last, "content", last)
+        if isinstance(text, list):
+            text = " ".join(
+                b.get("text", "") for b in text if isinstance(b, dict)
+            )
+        typer.echo(f"последнее сообщение: {str(text)[:200]}")
+    except Exception:  # noqa: BLE001 — инспекция не должна падать из-за формата
+        return
 
 
 if __name__ == "__main__":
