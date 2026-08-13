@@ -3,6 +3,7 @@
 import sys
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import typer
@@ -63,7 +64,7 @@ def seed(
 @app.command()
 def review(
     feature: str = typer.Argument(..., help="Имя фичи для релизного отчёта"),
-    output: str | None = typer.Option(None, help="Каталог для отчётов"),
+    output: str | None = typer.Option(None, help="Каталог для отчётов. По умолчанию создаётся подкаталог run_<feature>_<id> внутри reports_dir"),
     no_cost: bool = typer.Option(False, "--no-cost", help="Не считать стоимость LLM-вызовов"),
     init_db: bool = typer.Option(
         False, "--init-db", help="Создать схему БД перед прогоном, если её нет"
@@ -84,9 +85,10 @@ def review(
     ),
 ) -> None:
     """Запустить полный QA-review и сформировать release quality report."""
+    from qa_agent.config import get_settings
     from qa_agent.evaluation.metrics import CostTracker
     from qa_agent.graph.review_graph import run_review
-    from qa_agent.reporting import write_report, write_subagent_reports
+    from qa_agent.reporting import _slug, write_report, write_subagent_reports
     from qa_agent.tracing import setup_tracing
     from qa_agent.tracing.session import session_scope
 
@@ -95,6 +97,7 @@ def review(
     _preflight_db(init_db=init_db, yes=yes, no_input=no_input)
 
     thread_id = f"{feature}:{uuid.uuid4().hex[:8]}"
+    run_dir = Path(output) if output else get_settings().reports_dir / f"run_{_slug(thread_id)}"
     tracker = None if no_cost else CostTracker()
     subagent_outputs: dict[str, str] = {}
     with session_scope(thread_id) as session_id:
@@ -106,10 +109,10 @@ def review(
             subagent_outputs=subagent_outputs,
         )
     json_path, md_path = write_report(
-        report, output_dir=output, session_id=session_id
+        report, output_dir=run_dir, session_id=session_id
     )
     subagent_paths = write_subagent_reports(
-        feature, session_id, subagent_outputs, output_dir=output
+        feature, session_id, subagent_outputs, output_dir=run_dir
     )
 
     typer.echo(f"thread_id прогона: {thread_id}")
@@ -131,7 +134,7 @@ def resume(
     thread_id: str = typer.Argument(
         ..., help="thread_id прерванного прогона (из вывода `qa_agent review`)"
     ),
-    output: str | None = typer.Option(None, help="Каталог для отчётов"),
+    output: str | None = typer.Option(None, help="Каталог для отчётов. По умолчанию создаётся подкаталог run_<feature>_<id> внутри reports_dir"),
     no_cost: bool = typer.Option(False, "--no-cost", help="Не считать стоимость LLM-вызовов"),
     init_db: bool = typer.Option(
         False, "--init-db", help="Создать схему БД перед прогоном, если её нет"
@@ -152,9 +155,10 @@ def resume(
     ),
 ) -> None:
     """Продолжить прерванный прогон из чекпоинта (human-gate) по thread_id."""
+    from qa_agent.config import get_settings
     from qa_agent.evaluation.metrics import CostTracker
     from qa_agent.graph.review_graph import run_review
-    from qa_agent.reporting import write_report, write_subagent_reports
+    from qa_agent.reporting import _slug, write_report, write_subagent_reports
     from qa_agent.tracing import setup_tracing
     from qa_agent.tracing.session import session_scope
 
@@ -163,6 +167,7 @@ def resume(
     setup_tracing()
     _preflight_db(init_db=init_db, yes=yes, no_input=no_input)
 
+    run_dir = Path(output) if output else get_settings().reports_dir / f"run_{_slug(thread_id)}"
     tracker = None if no_cost else CostTracker()
     subagent_outputs: dict[str, str] = {}
     with session_scope(thread_id) as session_id:
@@ -175,10 +180,10 @@ def resume(
             subagent_outputs=subagent_outputs,
         )
     json_path, md_path = write_report(
-        report, output_dir=output, session_id=session_id
+        report, output_dir=run_dir, session_id=session_id
     )
     subagent_paths = write_subagent_reports(
-        feature, session_id, subagent_outputs, output_dir=output
+        feature, session_id, subagent_outputs, output_dir=run_dir
     )
 
     typer.echo(f"Продолжение прогона thread_id={thread_id}")

@@ -598,6 +598,26 @@ def _collect_stream_messages(chunk: Any, root: list[Any], any_msgs: list[Any]) -
                 root.append(m)
 
 
+def _final_state_messages(graph: Any, config: Any) -> list[Any]:
+    """Возвращает полный список сообщений из финального состояния графа.
+
+    Это более надёжный источник, чем сбор дельт из ``graph.stream``:
+    ``DeepAgentState.messages`` использует ``DeltaChannel`` (хранит дельты,
+    снапшотится раз в N сообщений), а ``stream_mode="updates"`` + ``subgraphs``
+    отдают только новые сообщения. Из-за этого вызов ``submit_release_report``
+    (часто после human-gate/resume) может не попасть в собранный список, и
+    отчёт превращается в «Пустой ответ агента». Финальное состояние графа
+    содержит все сообщения, поэтому берём их оттуда в приоритете.
+    """
+    try:
+        state = graph.get_state(config)
+    except Exception:  # noqa: BLE001 — get_state не должен ронять извлечение отчёта
+        return []
+    values = getattr(state, "values", None)
+    msgs = values.get("messages") if isinstance(values, dict) else None
+    return msgs if isinstance(msgs, list) else []
+
+
 def _set_run_attributes(sp: Any, report: ReleaseReport | None, feature: str) -> None:
     """Проставляет span-атрибуты по итоговому отчёту."""
     sp.set_attribute("qa_review.decision", report.decision.value if report else "none")
@@ -709,7 +729,14 @@ def _run_graph(
             if _exceeded():
                 report = _token_budget_error(feature, cost_tracker)
             else:
-                report = _extract_report({"messages": messages})
+                # Приоритет — полный список сообщений из финального состояния
+                # графа (get_state), а не дельты из stream: с DeltaChannel вызов
+                # submit_release_report после human-gate/resume может не попасть
+                # в собранный поток, давая «Пустой ответ агента». Если финальное
+                # состояние недоступно — фолбэк на собранные из stream сообщения.
+                final_messages = _final_state_messages(graph, config)
+                report_source = final_messages or messages
+                report = _extract_report({"messages": report_source})
                 if _exceeded():
                     report = _token_budget_error(feature, cost_tracker)
                 else:
@@ -721,8 +748,13 @@ def _run_graph(
                         and not _is_default_llm_report(report)
                     )
                     report = _assemble_release_report(feature, report, llm_provided)
+                    # Выводы субагентов берём из `any_msgs` (собранных из
+                    # graph.stream с subgraphs=True), а НЕ из финального состояния
+                    # корневого графа: субагенты исполняются как subgraphs через
+                    # инструмент `task`, и их сообщения с полем `name` не попадают
+                    # в `messages` корневого состояния.
                     subagent_outputs.update(
-                        _collect_subagent_outputs(any_msgs, SUBAGENT_NAMES)
+                        _collect_subagent_outputs(any_msgs or report_source, SUBAGENT_NAMES)
                     )
         except TokenBudgetExceeded:
             report = _token_budget_error(feature, cost_tracker)
