@@ -11,7 +11,7 @@ from langchain_core.messages import AIMessage
 from langchain_openai import ChatOpenAI
 
 from qa_agent.config import Settings
-from qa_agent.evaluation.metrics import CostTracker, TokenBudgetExceeded
+from qa_agent.evaluation.metrics import CostTracker
 from qa_agent.llm.router import ModelRouter
 from qa_agent.models.report import ReleaseDecision, ReleaseReport
 
@@ -160,9 +160,10 @@ def test_run_review_attaches_cost_callbacks(
     captured_config: dict[str, Any] = {}
 
     class _FakeGraph:
-        def invoke(self, inputs: Any, config: Any) -> ReleaseReport:
+        def stream(self, inputs: Any, config: Any, subgraphs: bool = False) -> Any:
             captured_config.update(config)
-            return ReleaseReport(feature="feature-x", decision=ReleaseDecision.GO)
+            report = ReleaseReport(feature="feature-x", decision=ReleaseDecision.GO)
+            yield {"values": {"messages": [report]}}
 
     monkeypatch.setattr(
         "qa_agent.graph.review_graph.create_review_graph", lambda *a, **k: _FakeGraph()
@@ -353,8 +354,9 @@ def test_run_review_wires_budget_from_settings(
     monkeypatch.setattr("qa_agent.graph.review_graph._db_dsn", lambda: None)
 
     class _FakeGraph:
-        def invoke(self, inputs: Any, config: Any) -> ReleaseReport:
-            return ReleaseReport(feature="feature-x", decision=ReleaseDecision.GO)
+        def stream(self, inputs: Any, config: Any, subgraphs: bool = False) -> Any:
+            report = ReleaseReport(feature="feature-x", decision=ReleaseDecision.GO)
+            yield {"values": {"messages": [report]}}
 
     monkeypatch.setattr(
         "qa_agent.graph.review_graph.create_review_graph", lambda *a, **k: _FakeGraph()
@@ -369,20 +371,57 @@ def test_run_review_enforces_token_budget(
     router: ModelRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Превышение бюджета токенов прерывает прогон с отчётом Error."""
+    from qa_agent.evaluation.metrics import CostTracker
     from qa_agent.graph.review_graph import run_review
 
     monkeypatch.setattr("qa_agent.graph.review_graph._validate_inputs", lambda f: None)
     monkeypatch.setattr("qa_agent.graph.review_graph._db_dsn", lambda: None)
 
-    class _BoomGraph:
-        def invoke(self, inputs: Any, config: Any) -> ReleaseReport:
-            raise TokenBudgetExceeded("over budget")
+    class _FakeGraph:
+        def stream(self, inputs: Any, config: Any, subgraphs: bool = False) -> Any:
+            report = ReleaseReport(feature="feature-x", decision=ReleaseDecision.GO)
+            yield {"values": {"messages": [report]}}
 
     monkeypatch.setattr(
-        "qa_agent.graph.review_graph.create_review_graph", lambda *a, **k: _BoomGraph()
+        "qa_agent.graph.review_graph.create_review_graph", lambda *a, **k: _FakeGraph()
     )
 
     tracker = CostTracker(token_budget=10)
+    tracker.add("openai/gpt-4o", 100, 100)  # уже превышен до старта
     report = run_review("feature-x", cost_tracker=tracker)
     assert report.decision is ReleaseDecision.ERROR
     assert "бюджет" in report.rationale.lower()
+
+
+def test_run_review_stops_stream_on_budget(
+    router: ModelRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Прогон прерывается в потоке сразу при превышении бюджета (ранняя остановка)."""
+    from qa_agent.evaluation.metrics import CostTracker
+    from qa_agent.graph.review_graph import run_review
+
+    monkeypatch.setattr("qa_agent.graph.review_graph._validate_inputs", lambda f: None)
+    monkeypatch.setattr("qa_agent.graph.review_graph._db_dsn", lambda: None)
+
+    tracker = CostTracker(token_budget=100)
+
+    class _CountingGraph:
+        def __init__(self) -> None:
+            self.yields = 0
+
+        def stream(self, inputs: Any, config: Any, subgraphs: bool = False) -> Any:
+            for _ in range(10):
+                self.yields += 1
+                # имитируем расход токенов внутри шага прогона
+                tracker.add("openai/gpt-4o", 60, 60)  # 120 > 100 после первого шага
+                yield {"values": {"messages": []}}
+
+    graph = _CountingGraph()
+    monkeypatch.setattr(
+        "qa_agent.graph.review_graph.create_review_graph", lambda *a, **k: graph
+    )
+
+    report = run_review("feature-x", cost_tracker=tracker)
+    assert report.decision is ReleaseDecision.ERROR
+    assert "бюджет" in report.rationale.lower()
+    assert graph.yields == 1  # остановка после первого шага, без лишних LLM-вызовов

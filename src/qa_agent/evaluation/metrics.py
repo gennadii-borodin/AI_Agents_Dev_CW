@@ -84,10 +84,6 @@ class CostTracker:
             self._total += prompt_tokens + completion_tokens
             self._cost += cost
             self._calls += 1
-            if self._token_budget is not None and self._total > self._token_budget:
-                raise TokenBudgetExceeded(
-                    f"Превышен бюджет токенов: {self._total} > {self._token_budget}"
-                )
 
     def snapshot(self) -> RunCost:
         """Возвращает копию накопленных метрик."""

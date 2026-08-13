@@ -35,7 +35,6 @@ from qa_agent.db.schema import get_engine
 from qa_agent.evaluation.metrics import (
     CostTracker,
     CostTrackingCallback,
-    TokenBudgetExceeded,
 )
 from qa_agent.llm.router import TaskTier, get_router
 from qa_agent.models.report import ReleaseDecision, ReleaseReport
@@ -242,70 +241,123 @@ def _token_budget_error(feature: str, tracker: Any) -> ReleaseReport:
     )
 
 
+def _stream_report_messages(chunk: Any) -> list[Any] | None:
+    """Извлекает список сообщений из чанка graph.stream (с учётом subgraphs)."""
+    data = chunk[1] if isinstance(chunk, tuple) and len(chunk) == 2 else chunk
+    if not isinstance(data, dict):
+        return None
+    values = data.get("values")
+    if not isinstance(values, dict):
+        return None
+    messages = values.get("messages")
+    return list(messages) if isinstance(messages, list) else None
+
+
+def _is_root_chunk(chunk: Any) -> bool:
+    """Чанк корневого графа (namespace пустой/None) либо чанк без namespace."""
+    if isinstance(chunk, tuple) and len(chunk) == 2:
+        return chunk[0] in (None, ())
+    return True
+
+
+def _collect_stream_messages(chunk: Any, root: list[Any], any_msgs: list[Any]) -> None:
+    """Сохраняет сообщения из чанка, отдавая приоритет корневому графу."""
+    messages = _stream_report_messages(chunk)
+    if messages is None:
+        return
+    any_msgs[:] = messages
+    if _is_root_chunk(chunk):
+        root[:] = messages
+
+
+def _set_run_attributes(sp: Any, report: ReleaseReport | None, feature: str) -> None:
+    """Проставляет span-атрибуты по итоговому отчёту."""
+    sp.set_attribute("qa_review.decision", report.decision.value if report else "none")
+    sp.set_attribute("qa_review.supervisor_model", get_settings().model_senior)
+    if report is not None:
+        sp.set_attribute("qa_review.is_error", report.decision is ReleaseDecision.ERROR)
+        sp.set_attribute("qa_review.needs_human_approval", report.needs_human_approval)
+        sp.set_attribute("qa_review.num_risks", len(report.risks or []))
+        sp.set_attribute("qa_review.num_blockers", len(report.blockers or []))
+        cov = report.coverage
+        if cov is not None:
+            sp.set_attribute("qa_review.total_requirements", cov.total_requirements)
+            sp.set_attribute("qa_review.weighted_coverage_pct", cov.weighted_coverage_pct)
+            sp.set_attribute("qa_review.critical_coverage_pct", cov.critical_coverage_pct)
+        td = report.test_design
+        if td is not None:
+            sp.set_attribute("qa_review.test_design_score", td.score)
+        st = report.standards
+        if st is not None:
+            sp.set_attribute("qa_review.standards_compliance_pct", st.compliance_pct)
+            sp.set_attribute("qa_review.blocking_violations", st.blocking_violations)
+    else:
+        sp.set_attribute("qa_review.is_error", True)
+
+
 def _run_graph(
     graph: Any, inputs: Any, config: Any, feature: str, cost_tracker: Any = None
 ) -> ReleaseReport:
-    """Выполняет граф с обработкой human-gate (GraphInterrupt) и бюджета токенов."""
-    report: ReleaseReport | None = None
+    """Выполняет граф в потоковом режиме с ранней остановкой по бюджету токенов.
 
-    def _budget_exceeded() -> bool:
+    Callback (CostTrackingCallback.on_llm_end) больше не бросает исключение —
+    LangChain глушит исключения из колбэков и лишь засоряет консоль
+    («Error in ... callback»), не останавливая прогон. Вместо этого драйвер
+    сам итерирует graph.stream и прерывает итерацию, как только
+    CostTracker.is_exceeded(). Это останавливает прогон сразу на следующем шаге
+    после превышения бюджета — без лишних LLM-вызовов.
+    """
+    report: ReleaseReport | None = None
+    messages: list[Any] = []
+
+    def _exceeded() -> bool:
         return cost_tracker is not None and cost_tracker.is_exceeded()
 
+    def _stream(state_inputs: Any) -> list[Any]:
+        root: list[Any] = []
+        any_msgs: list[Any] = []
+        for chunk in graph.stream(state_inputs, config, subgraphs=True):
+            _collect_stream_messages(chunk, root, any_msgs)
+            if _exceeded():
+                break
+        return root or any_msgs
+
     with span("qa_review.run_graph", {"qa_review.feature": feature}) as sp:
-        try:
-            result = graph.invoke(inputs, config)
-            report = _extract_report(result)
-            if _budget_exceeded():
-                report = _token_budget_error(feature, cost_tracker)
-        except TokenBudgetExceeded:
+        if _exceeded():
             report = _token_budget_error(feature, cost_tracker)
+            _set_run_attributes(sp, report, feature)
+            return report
+        try:
+            messages = _stream(inputs)
         except GraphInterrupt:
             attempts = 0
             for _ in range(3):
                 attempts += 1
                 _ask_human(feature)
                 try:
-                    result = graph.invoke(None, config)
-                    report = _extract_report(result)
-                    if _budget_exceeded():
-                        report = _token_budget_error(feature, cost_tracker)
-                        break
-                except TokenBudgetExceeded:
-                    report = _token_budget_error(feature, cost_tracker)
-                    break
+                    messages = _stream(None)
                 except GraphInterrupt:
                     continue
+                break
             else:
                 report = ReleaseReport(
                     feature=feature,
                     decision=ReleaseDecision.NO_GO,
                     needs_human_approval=True,
-                    rationale="Подтверждение человека не получено (превышен лимит попыток).",
+                    rationale=(
+                        "Подтверждение человека не получено (превышен лимит попыток)."
+                    ),
                 )
-            sp.set_attribute("qa_review.human_attempts", attempts)
-        sp.set_attribute(
-            "qa_review.decision", report.decision.value if report else "none"
-        )
-        sp.set_attribute("qa_review.supervisor_model", get_settings().model_senior)
-        if report is not None:
-            sp.set_attribute("qa_review.is_error", report.decision is ReleaseDecision.ERROR)
-            sp.set_attribute("qa_review.needs_human_approval", report.needs_human_approval)
-            sp.set_attribute("qa_review.num_risks", len(report.risks or []))
-            sp.set_attribute("qa_review.num_blockers", len(report.blockers or []))
-            cov = report.coverage
-            if cov is not None:
-                sp.set_attribute("qa_review.total_requirements", cov.total_requirements)
-                sp.set_attribute("qa_review.weighted_coverage_pct", cov.weighted_coverage_pct)
-                sp.set_attribute("qa_review.critical_coverage_pct", cov.critical_coverage_pct)
-            td = report.test_design
-            if td is not None:
-                sp.set_attribute("qa_review.test_design_score", td.score)
-            st = report.standards
-            if st is not None:
-                sp.set_attribute("qa_review.standards_compliance_pct", st.compliance_pct)
-                sp.set_attribute("qa_review.blocking_violations", st.blocking_violations)
+                sp.set_attribute("qa_review.human_attempts", attempts)
+                _set_run_attributes(sp, report, feature)
+                return report
+        if _exceeded():
+            report = _token_budget_error(feature, cost_tracker)
         else:
-            sp.set_attribute("qa_review.is_error", True)
+            report = _extract_report({"messages": messages})
+            if _exceeded():
+                report = _token_budget_error(feature, cost_tracker)
+        _set_run_attributes(sp, report, feature)
     return report or ReleaseReport(
         feature=feature, decision=ReleaseDecision.ERROR, rationale="Агент не вернул отчёт."
     )
