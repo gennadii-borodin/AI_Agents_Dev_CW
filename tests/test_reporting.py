@@ -5,8 +5,18 @@ from pathlib import Path
 
 import pytest
 
-from qa_agent.models.report import ReleaseDecision, ReleaseReport
-from qa_agent.reporting import _slug, render_markdown, write_report
+from qa_agent.models.report import (
+    ReleaseDecision,
+    ReleaseReport,
+    SubagentReport,
+    subagent_report_filename,
+)
+from qa_agent.reporting import (
+    _slug,
+    render_markdown,
+    write_report,
+    write_review_bundle,
+)
 
 
 def _sample_report() -> ReleaseReport:
@@ -77,3 +87,43 @@ def test_write_report_includes_session_id(tmp_path: Path) -> None:
     )
     assert json_path.name == "payment_refund.payments-ab12cd34.report.json"
     assert md_path.name == "payment_refund.payments-ab12cd34.report.md"
+
+
+def test_write_review_bundle_creates_folder(tmp_path: Path) -> None:
+    """write_review_bundle создаёт папку на review с итоговым и субагентскими отчётами."""
+    sub_reports = [
+        SubagentReport(
+            name="coverage_analyst",
+            title="Анализ покрытия требований",
+            content="## Покрытие\nВсего: 20, покрыто: 20.",
+        ),
+        SubagentReport(
+            name="test_design_analyst",
+            title="Анализ качества тест-дизайна",
+            content="## Дизайн\nTestDesignScore: 53.",
+        ),
+    ]
+    json_path, md_path, sub_paths = write_review_bundle(
+        _sample_report(),
+        sub_reports,
+        output_dir=tmp_path,
+        session_id="payments-ab12cd34",
+    )
+
+    folder = tmp_path / "payment_refund-payments-ab12cd34"
+    assert json_path == folder / "release_report.json"
+    assert md_path == folder / "release_report.md"
+    assert json_path.exists() and md_path.exists()
+    assert len(sub_paths) == 2
+    assert (folder / "coverage-analysis.md").exists()
+    assert (folder / "test-design-analysis.md").exists()
+    coverage_md = (folder / "coverage-analysis.md").read_text(encoding="utf-8")
+    assert coverage_md.startswith("# Анализ покрытия требований")
+    assert "## Покрытие" in coverage_md
+
+
+def test_subagent_report_filename_mapping() -> None:
+    """Человекочитаемые имена файлов для известных субагентов."""
+    assert subagent_report_filename("coverage_analyst") == "coverage-analysis.md"
+    assert subagent_report_filename("standards_analyst") == "standards-compliance.md"
+    assert subagent_report_filename("unknown_subagent") == "unknown-subagent.md"

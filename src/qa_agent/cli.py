@@ -64,7 +64,7 @@ def review(
     """Запустить полный QA-review и сформировать release quality report."""
     from qa_agent.evaluation.metrics import CostTracker
     from qa_agent.graph.review_graph import run_review
-    from qa_agent.reporting import write_report
+    from qa_agent.reporting import write_review_bundle
     from qa_agent.tracing import setup_tracing
 
     setup_tracing()
@@ -72,14 +72,18 @@ def review(
     from qa_agent.tracing.session import session_scope
 
     with session_scope(feature) as session_id:
-        report = run_review(feature=feature, cost_tracker=tracker)
-    json_path, md_path = write_report(
-        report, output_dir=output, session_id=session_id
+        result = run_review(feature=feature, cost_tracker=tracker)
+    report = result.report
+    json_path, md_path, subagent_paths = write_review_bundle(
+        report, result.subagent_reports, output_dir=output, session_id=session_id
     )
 
     typer.echo(f"Решение: {report.decision.value}")
+    typer.echo(f"Папка отчёта: {json_path.parent}")
     typer.echo(f"Отчёт (JSON): {json_path}")
     typer.echo(f"Отчёт (MD):   {md_path}")
+    for sub_path in subagent_paths:
+        typer.echo(f"Субагент:     {sub_path}")
     if tracker is not None:
         cost = tracker.snapshot()
         typer.echo(

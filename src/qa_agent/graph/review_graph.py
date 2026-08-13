@@ -19,7 +19,7 @@ from deepagents import (
 )
 from deepagents.backends import FilesystemBackend
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import StructuredTool, tool
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.errors import GraphInterrupt
@@ -30,7 +30,13 @@ from qa_agent.db.repository import fetch_requirements
 from qa_agent.db.schema import get_engine
 from qa_agent.evaluation.metrics import CostTracker, CostTrackingCallback
 from qa_agent.llm.router import TaskTier, get_router
-from qa_agent.models.report import ReleaseDecision, ReleaseReport
+from qa_agent.models.report import (
+    ReleaseDecision,
+    ReleaseReport,
+    ReviewResult,
+    SubagentReport,
+    subagent_title,
+)
 from qa_agent.tools.agent_tools import AGENT_TOOLS
 from qa_agent.tracing.spans import span, traced
 
@@ -149,8 +155,8 @@ def _validate_inputs(feature: str) -> ReleaseReport | None:
 def run_review(
     feature: str,
     cost_tracker: CostTracker | None = None,
-) -> ReleaseReport:
-    """Запускает полный QA-review фичи и возвращает release quality report.
+) -> ReviewResult:
+    """Запускает полный QA-review фичи и возвращает результат review.
 
     Branch 1 — пустые/невалидные данные → отчёт Error без вызова LLM.
     Branch 2 — решение QA-lead; при Go with risks / No-Go граф приостанавливается
@@ -162,11 +168,12 @@ def run_review(
             к графу подключается CostTrackingCallback.
 
     Returns:
-        ReleaseReport с рекомендацией и сводками.
+        ReviewResult с итоговым отчётом (report) и детальными отчётами
+        субагентов (subagent_reports).
     """
     early = _validate_inputs(feature)
     if early is not None:
-        return early
+        return ReviewResult(report=early)
 
     dsn = _db_dsn()
     user_msg = (
@@ -181,7 +188,8 @@ def run_review(
 
     if dsn is None:
         graph = create_review_graph(feature)
-        return _run_graph(graph, inputs, config, feature)
+        report, subagent_reports = _run_graph(graph, inputs, config, feature)
+        return ReviewResult(report=report, subagent_reports=subagent_reports)
 
     from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
     from psycopg import Connection
@@ -199,12 +207,57 @@ def run_review(
         saver = PostgresSaver(conn, serde=serde)
         saver.setup()
         graph = create_review_graph(feature, checkpointer=saver)
-        return _run_graph(graph, inputs, config, feature)
+        report, subagent_reports = _run_graph(graph, inputs, config, feature)
+        return ReviewResult(report=report, subagent_reports=subagent_reports)
 
 
-def _run_graph(graph: Any, inputs: Any, config: Any, feature: str) -> ReleaseReport:
+def _extract_subagent_reports(result: object) -> list[SubagentReport]:
+    """Извлекает детальные отчёты субагентов из результатов графа.
+
+    Каждый вызов субагента через инструмент ``task`` оставляет в истории
+    AIMessage с tool_call (name=task, args.subagent_type) и соответствующий
+    ToolMessage (tool_call_id совпадает), содержащий текстовый отчёт субагента.
+    """
+    messages = (
+        result.get("messages") if isinstance(result, dict) else None
+    )
+    if messages is None and hasattr(result, "messages"):
+        messages = result.messages
+    if not isinstance(messages, list):
+        return []
+    type_by_id: dict[str, str] = {}
+    for msg in messages:
+        if not isinstance(msg, AIMessage):
+            continue
+        for tc in msg.tool_calls or []:
+            if tc.get("name") == "task":
+                subagent_type = (tc.get("args") or {}).get("subagent_type")
+                call_id = tc.get("id")
+                if subagent_type and call_id:
+                    type_by_id[call_id] = subagent_type
+    reports_by_name: dict[str, SubagentReport] = {}
+    for msg in messages:
+        if not isinstance(msg, ToolMessage):
+            continue
+        tool_call_id = msg.tool_call_id
+        if not tool_call_id:
+            continue
+        name = type_by_id.get(tool_call_id)
+        if name is None:
+            continue
+        content = msg.content if isinstance(msg.content, str) else str(msg.content)
+        reports_by_name[name] = SubagentReport(
+            name=name, title=subagent_title(name), content=content
+        )
+    return list(reports_by_name.values())
+
+
+def _run_graph(
+    graph: Any, inputs: Any, config: Any, feature: str
+) -> tuple[ReleaseReport, list[SubagentReport]]:
     """Выполняет граф с обработкой human-gate (GraphInterrupt)."""
     report: ReleaseReport | None = None
+    result: object | None = None
     with span("qa_review.run_graph", {"qa_review.feature": feature}) as sp:
         try:
             result = graph.invoke(inputs, config)
@@ -251,8 +304,16 @@ def _run_graph(graph: Any, inputs: Any, config: Any, feature: str) -> ReleaseRep
                 sp.set_attribute("qa_review.blocking_violations", st.blocking_violations)
         else:
             sp.set_attribute("qa_review.is_error", True)
-    return report or ReleaseReport(
-        feature=feature, decision=ReleaseDecision.ERROR, rationale="Агент не вернул отчёт."
+        subagent_reports = (
+            _extract_subagent_reports(result) if result is not None else []
+        )
+        sp.set_attribute("qa_review.num_subagent_reports", len(subagent_reports))
+    return (
+        report
+        or ReleaseReport(
+            feature=feature, decision=ReleaseDecision.ERROR, rationale="Агент не вернул отчёт."
+        ),
+        subagent_reports,
     )
 
 

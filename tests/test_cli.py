@@ -12,7 +12,7 @@ import pytest
 from typer.testing import CliRunner
 
 from qa_agent.cli import app
-from qa_agent.models.report import ReleaseDecision, ReleaseReport
+from qa_agent.models.report import ReleaseDecision, ReleaseReport, ReviewResult
 
 runner = CliRunner()
 
@@ -63,7 +63,7 @@ def test_review_writes_reports(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
     """Команда review формирует JSON и Markdown и печатает решение/метрики."""
     monkeypatch.setattr(
         "qa_agent.graph.review_graph.run_review",
-        lambda feature, cost_tracker=None: _sample_report(feature),
+        lambda feature, cost_tracker=None: ReviewResult(report=_sample_report(feature)),
     )
     trace_calls = _stub_tracing(monkeypatch)
     _stub_session(monkeypatch)
@@ -73,8 +73,9 @@ def test_review_writes_reports(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
     assert trace_calls["n"] == 1
     assert "Go with risks" in result.output
     assert "Метрики" in result.output
-    json_file = tmp_path / f"payment-refund.{_FIXED_SESSION_ID}.report.json"
-    md_file = tmp_path / f"payment-refund.{_FIXED_SESSION_ID}.report.md"
+    folder = tmp_path / f"payment-refund-{_FIXED_SESSION_ID}"
+    json_file = folder / "release_report.json"
+    md_file = folder / "release_report.md"
     assert json_file.exists()
     assert md_file.exists()
     assert "GO WITH RISKS" in md_file.read_text(encoding="utf-8")
@@ -89,7 +90,7 @@ def test_review_branch1_error_still_writes(
     )
     monkeypatch.setattr(
         "qa_agent.graph.review_graph.run_review",
-        lambda feature, cost_tracker=None: error_report,
+        lambda feature, cost_tracker=None: ReviewResult(report=error_report),
     )
     _stub_tracing(monkeypatch)
     _stub_session(monkeypatch)
@@ -97,4 +98,4 @@ def test_review_branch1_error_still_writes(
     result = runner.invoke(app, ["review", "x", "--output", str(tmp_path), "--no-cost"])
     assert result.exit_code == 0, result.output
     assert "Error" in result.output
-    assert (tmp_path / f"x.{_FIXED_SESSION_ID}.report.json").exists()
+    assert (tmp_path / f"x-{_FIXED_SESSION_ID}" / "release_report.json").exists()

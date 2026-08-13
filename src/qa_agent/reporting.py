@@ -9,7 +9,12 @@ import re
 from pathlib import Path
 
 from qa_agent.config import get_settings
-from qa_agent.models.report import ReleaseDecision, ReleaseReport
+from qa_agent.models.report import (
+    ReleaseDecision,
+    ReleaseReport,
+    SubagentReport,
+    subagent_report_filename,
+)
 from qa_agent.tracing.spans import span
 
 _DECISION_EMOJI: dict[ReleaseDecision, str] = {
@@ -119,4 +124,59 @@ def write_report(
     return json_path, md_path
 
 
-__all__ = ["render_markdown", "write_report"]
+def _render_subagent_md(subagent_report: SubagentReport) -> str:
+    """Markdown-представление детального отчёта субагента."""
+    return f"# {subagent_report.title}\n\n{subagent_report.content.rstrip()}\n"
+
+
+def write_review_bundle(
+    report: ReleaseReport,
+    subagent_reports: list[SubagentReport],
+    output_dir: str | Path | None = None,
+    session_id: str | None = None,
+) -> tuple[Path, Path, list[Path]]:
+    """Пишет результат review в отдельную папку; возвращает (json, md, subagent_paths).
+
+    Для каждого review создаётся каталог ``<slug-фичи>[-<slug-сессии>]`` внутри
+    ``reports_dir``. В него кладутся итоговый отчёт (release_report.json/md) и
+    детальные отчёты субагентов с человекочитаемыми именами.
+
+    Args:
+        report: итоговый отчёт агента.
+        subagent_reports: детальные отчёты субагентов.
+        output_dir: базовый каталог; по умолчанию ``settings.reports_dir``.
+        session_id: опциональный id сессии Phoenix; включается в имя папки.
+    """
+    settings = get_settings()
+    base = Path(output_dir) if output_dir else settings.reports_dir
+    base.mkdir(parents=True, exist_ok=True)
+    slug = _slug(report.feature)
+    session_part = f"-{_slug(session_id)}" if session_id else ""
+    folder = base / f"{slug}{session_part}"
+    folder.mkdir(parents=True, exist_ok=True)
+    json_path = folder / "release_report.json"
+    md_path = folder / "release_report.md"
+    with span(
+        "reporting.write_review_bundle",
+        {
+            "report.feature": report.feature,
+            "report.decision": report.decision.value,
+        },
+    ) as sp:
+        json_path.write_text(
+            report.model_dump_json(indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        md_path.write_text(render_markdown(report), encoding="utf-8")
+        subagent_paths: list[Path] = []
+        for sr in subagent_reports:
+            sub_path = folder / subagent_report_filename(sr.name)
+            sub_path.write_text(_render_subagent_md(sr), encoding="utf-8")
+            subagent_paths.append(sub_path)
+        sp.set_attribute("report.json_bytes", json_path.stat().st_size)
+        sp.set_attribute("report.md_bytes", md_path.stat().st_size)
+        sp.set_attribute("report.num_subagent_reports", len(subagent_paths))
+    return json_path, md_path, subagent_paths
+
+
+__all__ = ["render_markdown", "write_report", "write_review_bundle"]

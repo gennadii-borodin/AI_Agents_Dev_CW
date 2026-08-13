@@ -7,7 +7,7 @@
 from typing import Any
 
 import pytest
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langchain_openai import ChatOpenAI
 
 from qa_agent.config import Settings
@@ -166,9 +166,9 @@ def test_run_review_attaches_cost_callbacks(
     monkeypatch.setattr("qa_agent.graph.review_graph._db_dsn", lambda: None)
 
     tracker = CostTracker()
-    report = run_review("feature-x", cost_tracker=tracker)
+    result = run_review("feature-x", cost_tracker=tracker)
 
-    assert report.decision is ReleaseDecision.GO
+    assert result.report.decision is ReleaseDecision.GO
     assert "callbacks" in captured_config
     assert captured_config["callbacks"][0].__class__.__name__ == "CostTrackingCallback"
 
@@ -259,3 +259,54 @@ def test_extract_report_tool_call_priority_over_text() -> None:
     result = _extract_report({"messages": [text_msg, tool_msg]})
     assert result.decision is ReleaseDecision.GO
     assert result.rationale == "ok"
+
+
+def test_extract_subagent_reports() -> None:
+    """Отчёты субагентов извлекаются по соответствию task tool_call_id."""
+    from qa_agent.graph.review_graph import _extract_subagent_reports
+
+    task_call = {
+        "name": "task",
+        "id": "call_x",
+        "args": {"subagent_type": "coverage_analyst", "description": "проверь"},
+        "type": "tool_call",
+    }
+    ai = AIMessage(content="", tool_calls=[task_call])
+    tm = ToolMessage(content="## Покрытие\nВсего: 20", tool_call_id="call_x", name="task")
+    reports = _extract_subagent_reports({"messages": [ai, tm]})
+    assert len(reports) == 1
+    assert reports[0].name == "coverage_analyst"
+    assert reports[0].title == "Анализ покрытия требований"
+    assert "Покрытие" in reports[0].content
+
+
+def test_extract_subagent_reports_ignores_other_tools() -> None:
+    """Обычные tool-сообщения без task не считаются отчётами субагентов."""
+    from qa_agent.graph.review_graph import _extract_subagent_reports
+
+    tm = ToolMessage(content="что-то", tool_call_id="other", name="read_file")
+    assert _extract_subagent_reports({"messages": [tm]}) == []
+
+
+def test_extract_subagent_reports_empty() -> None:
+    """Пустой результат графа → пустой список отчётов субагентов."""
+    from qa_agent.graph.review_graph import _extract_subagent_reports
+
+    assert _extract_subagent_reports({"messages": []}) == []
+    assert _extract_subagent_reports(None) == []
+
+
+def test_extract_subagent_reports_dedupes() -> None:
+    """Повторные вызовы одного субагента → один отчёт (берётся последний)."""
+    from qa_agent.graph.review_graph import _extract_subagent_reports
+
+    def _call(cid: str) -> dict[str, Any]:
+        args = {"subagent_type": "coverage_analyst"}
+        return {"name": "task", "id": cid, "args": args, "type": "tool_call"}
+
+    ai = AIMessage(content="", tool_calls=[_call("a"), _call("b")])
+    first = ToolMessage(content="первый прогон", tool_call_id="a", name="task")
+    second = ToolMessage(content="второй прогон", tool_call_id="b", name="task")
+    reports = _extract_subagent_reports({"messages": [ai, first, second]})
+    assert len(reports) == 1
+    assert reports[0].content == "второй прогон"
