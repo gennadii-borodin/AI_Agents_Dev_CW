@@ -22,7 +22,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.tools import StructuredTool, tool
 from langgraph.checkpoint.postgres import PostgresSaver
-from langgraph.errors import GraphInterrupt
+from langgraph.errors import GraphInterrupt, GraphRecursionError
 
 from qa_agent.agents import SUPERVISOR_SYSTEM_PROMPT, build_subagents
 from qa_agent.config import PROJECT_ROOT, get_settings
@@ -200,6 +200,7 @@ def run_review(
     )
     inputs: Any = {"messages": [("user", user_msg)]}
     config: Any = {"configurable": {"thread_id": feature}}
+    config["recursion_limit"] = get_settings().recursion_limit
     if cost_tracker is not None:
         config["callbacks"] = [CostTrackingCallback(cost_tracker)]
 
@@ -239,6 +240,18 @@ def _token_budget_error(feature: str, tracker: Any) -> ReleaseReport:
         feature=feature,
         decision=ReleaseDecision.ERROR,
         rationale="Превышен бюджет токенов прогона." + detail,
+    )
+
+
+def _recursion_limit_error(feature: str, limit: int) -> ReleaseReport:
+    """Формирует отчёт об ошибке при исчерпании лимита шагов графа."""
+    return ReleaseReport(
+        feature=feature,
+        decision=ReleaseDecision.ERROR,
+        rationale=(
+            f"Превышен лимит шагов графа (recursion_limit={limit}). "
+            "Возможно зацикливание супервизора или субагентов."
+        ),
     )
 
 
@@ -367,6 +380,9 @@ def _run_graph(
                     report = _token_budget_error(feature, cost_tracker)
         except TokenBudgetExceeded:
             report = _token_budget_error(feature, cost_tracker)
+        except GraphRecursionError:
+            sp.set_attribute("qa_review.recursion_limit_hit", True)
+            report = _recursion_limit_error(feature, get_settings().recursion_limit)
         except Exception:  # noqa: BLE001 — бюджет может превыситься внутри графа
             if _exceeded():
                 report = _token_budget_error(feature, cost_tracker)

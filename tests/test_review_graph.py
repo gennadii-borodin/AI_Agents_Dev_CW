@@ -10,7 +10,7 @@ import pytest
 from langchain_core.messages import AIMessage
 from langchain_openai import ChatOpenAI
 
-from qa_agent.config import Settings
+from qa_agent.config import Settings, get_settings
 from qa_agent.evaluation.metrics import CostTracker
 from qa_agent.llm.router import ModelRouter
 from qa_agent.models.report import ReleaseDecision, ReleaseReport
@@ -459,3 +459,52 @@ def test_run_review_budget_error_from_callback(
     report = run_review("feature-x", cost_tracker=tracker)
     assert report.decision is ReleaseDecision.ERROR
     assert "бюджет" in report.rationale.lower()
+
+
+def test_run_review_passes_recursion_limit_to_graph(
+    router: ModelRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """settings.recursion_limit передаётся в graph.stream через config."""
+    from qa_agent.graph.review_graph import run_review
+
+    monkeypatch.setattr("qa_agent.graph.review_graph._validate_inputs", lambda f: None)
+    monkeypatch.setattr("qa_agent.graph.review_graph._db_dsn", lambda: None)
+
+    captured: dict[str, Any] = {}
+
+    class _FakeGraph:
+        def stream(self, inputs: Any, config: Any, subgraphs: bool = False) -> Any:
+            captured.update(config)
+            yield {"values": {"messages": []}}
+
+    monkeypatch.setattr(
+        "qa_agent.graph.review_graph.create_review_graph", lambda *a, **k: _FakeGraph()
+    )
+
+    report = run_review("feature-x")
+    assert report.decision is ReleaseDecision.ERROR
+    assert captured.get("recursion_limit") == get_settings().recursion_limit
+
+
+def test_run_review_recursion_limit_returns_error_report(
+    router: ModelRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Исчерпание лимита шагов графа возвращает ERROR-отчёт без проброса исключения."""
+    from langgraph.errors import GraphRecursionError
+
+    from qa_agent.graph.review_graph import run_review
+
+    monkeypatch.setattr("qa_agent.graph.review_graph._validate_inputs", lambda f: None)
+    monkeypatch.setattr("qa_agent.graph.review_graph._db_dsn", lambda: None)
+
+    class _FakeGraph:
+        def stream(self, inputs: Any, config: Any, subgraphs: bool = False) -> Any:
+            raise GraphRecursionError()
+
+    monkeypatch.setattr(
+        "qa_agent.graph.review_graph.create_review_graph", lambda *a, **k: _FakeGraph()
+    )
+
+    report = run_review("feature-x")
+    assert report.decision is ReleaseDecision.ERROR
+    assert "лимит шагов" in report.rationale
