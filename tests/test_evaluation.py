@@ -8,6 +8,7 @@ from qa_agent.evaluation.metrics import (
     CostTracker,
     CostTrackingCallback,
     RunCost,
+    TokenBudgetExceeded,
 )
 from qa_agent.evaluation.retry import (
     CircuitBreaker,
@@ -94,8 +95,8 @@ def test_cost_tracker_budget_exceeded_flag() -> None:
     assert tracker.is_exceeded() is True
 
 
-def test_cost_tracking_callback_does_not_raise() -> None:
-    """Callback on_llm_end не бросает при превышении бюджета (нет спама в консоли)."""
+def test_cost_tracking_callback_raises_on_budget_exceeded() -> None:
+    """Callback бросает TokenBudgetExceeded при превышении бюджета (per-LLM-call)."""
 
     class _FakeResponse:
         response_metadata: dict[str, Any] = {"model": "openai/gpt-4o"}
@@ -105,8 +106,30 @@ def test_cost_tracking_callback_does_not_raise() -> None:
 
     tracker = CostTracker(token_budget=1)
     cb = CostTrackingCallback(tracker)
-    cb.on_llm_end(_FakeResponse())  # не должно бросать исключение
+    with pytest.raises(TokenBudgetExceeded):
+        cb.on_llm_end(_FakeResponse())
     assert tracker.is_exceeded() is True
+
+
+def test_cost_tracking_callback_no_raise_within_budget() -> None:
+    """В рамках бюджета callback не бросает исключение."""
+
+    class _FakeResponse:
+        response_metadata: dict[str, Any] = {"model": "openai/gpt-4o"}
+        llm_output: dict[str, Any] = {
+            "token_usage": {"prompt_tokens": 5, "completion_tokens": 5}
+        }
+
+    tracker = CostTracker(token_budget=100)
+    cb = CostTrackingCallback(tracker)
+    cb.on_llm_end(_FakeResponse())  # не должно бросать
+    assert tracker.is_exceeded() is False
+
+
+def test_cost_tracking_callback_sets_raise_error() -> None:
+    """Callback настроен на проброс исключений (raise_error=True)."""
+    tracker = CostTracker()
+    assert CostTrackingCallback(tracker).raise_error is True
 
 
 def test_cost_tracker_no_budget_is_unbounded() -> None:

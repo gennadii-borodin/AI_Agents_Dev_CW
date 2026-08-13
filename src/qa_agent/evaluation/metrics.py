@@ -139,10 +139,18 @@ def _extract_model(response: Any) -> str:
 
 
 class CostTrackingCallback(BaseCallbackHandler):
-    """LangChain-callback: учитывает токены/стоимость через CostTracker."""
+    """LangChain-callback: учитывает токены/стоимость через CostTracker.
+
+    При превышении бюджета (CostTracker.is_exceeded()) бросает TokenBudgetExceeded
+    ИЗНУТРИ завершения LLM-вызова. В отличие от «глухого» колбэка, флаг
+    raise_error=True заставляет LangChain пробросить это исключение наружу
+    (manager.py: handle_event перебрасывает, если handler.raise_error=True),
+    поэтому оно поднимается из graph.stream до _run_graph и останавливает прогон
+    на конкретном LLM-вызове, а не после шага.
+    """
 
     def __init__(self, tracker: CostTracker) -> None:
-        super().__init__()
+        self.raise_error = True
         self._tracker = tracker
 
     def on_llm_end(
@@ -153,12 +161,18 @@ class CostTrackingCallback(BaseCallbackHandler):
         parent_run_id: Any = None,
         **kwargs: Any,
     ) -> None:
-        """При завершении LLM-вызова обновляет трекер стоимости."""
+        """При завершении LLM-вызова обновляет трекер и проверяет бюджет."""
         prompt_tokens, completion_tokens = _extract_usage(response)
         if prompt_tokens == 0 and completion_tokens == 0:
             return
         model = _extract_model(response)
         self._tracker.add(model, prompt_tokens, completion_tokens)
+        if self._tracker.is_exceeded():
+            snap = self._tracker.snapshot()
+            budget = self._tracker.token_budget
+            raise TokenBudgetExceeded(
+                f"Превышен бюджет токенов прогона: {snap.total_tokens} > {budget}."
+            )
 
 
 __all__ = [

@@ -35,6 +35,7 @@ from qa_agent.db.schema import get_engine
 from qa_agent.evaluation.metrics import (
     CostTracker,
     CostTrackingCallback,
+    TokenBudgetExceeded,
 )
 from qa_agent.llm.router import TaskTier, get_router
 from qa_agent.models.report import ReleaseDecision, ReleaseReport
@@ -319,7 +320,12 @@ def _run_graph(
         for chunk in graph.stream(state_inputs, config, subgraphs=True):
             _collect_stream_messages(chunk, root, any_msgs)
             if _exceeded():
-                break
+                # Бюджет мог быть превышен внутри LLM-вызова (колбэк бросает
+                # TokenBudgetExceeded), но здесь — гарантированная остановка прогона
+                # на границе шага даже если колбэк по какой-то причине не сработал.
+                # Бросаем обычное исключение (не GeneratorExit), чтобы graph.stream
+                # корректно развернулся и оно дошло до _run_graph.
+                raise TokenBudgetExceeded("Превышен бюджет токенов прогона.")
         return root or any_msgs
 
     with span("qa_review.run_graph", {"qa_review.feature": feature}) as sp:
@@ -328,35 +334,44 @@ def _run_graph(
             _set_run_attributes(sp, report, feature)
             return report
         try:
-            messages = _stream(inputs)
-        except GraphInterrupt:
-            attempts = 0
-            for _ in range(3):
-                attempts += 1
-                _ask_human(feature)
-                try:
-                    messages = _stream(None)
-                except GraphInterrupt:
-                    continue
-                break
-            else:
-                report = ReleaseReport(
-                    feature=feature,
-                    decision=ReleaseDecision.NO_GO,
-                    needs_human_approval=True,
-                    rationale=(
-                        "Подтверждение человека не получено (превышен лимит попыток)."
-                    ),
-                )
-                sp.set_attribute("qa_review.human_attempts", attempts)
-                _set_run_attributes(sp, report, feature)
-                return report
-        if _exceeded():
-            report = _token_budget_error(feature, cost_tracker)
-        else:
-            report = _extract_report({"messages": messages})
+            try:
+                messages = _stream(inputs)
+            except GraphInterrupt:
+                attempts = 0
+                for _ in range(3):
+                    attempts += 1
+                    _ask_human(feature)
+                    try:
+                        messages = _stream(None)
+                    except GraphInterrupt:
+                        continue
+                    break
+                else:
+                    report = ReleaseReport(
+                        feature=feature,
+                        decision=ReleaseDecision.NO_GO,
+                        needs_human_approval=True,
+                        rationale=(
+                            "Подтверждение человека не получено (превышен лимит попыток)."
+                        ),
+                    )
+                    sp.set_attribute("qa_review.human_attempts", attempts)
+                    _set_run_attributes(sp, report, feature)
+                    return report
+            # Успешное завершение (после старта или после human-gate).
             if _exceeded():
                 report = _token_budget_error(feature, cost_tracker)
+            else:
+                report = _extract_report({"messages": messages})
+                if _exceeded():
+                    report = _token_budget_error(feature, cost_tracker)
+        except TokenBudgetExceeded:
+            report = _token_budget_error(feature, cost_tracker)
+        except Exception:  # noqa: BLE001 — бюджет может превыситься внутри графа
+            if _exceeded():
+                report = _token_budget_error(feature, cost_tracker)
+            else:
+                raise
         _set_run_attributes(sp, report, feature)
     return report or ReleaseReport(
         feature=feature, decision=ReleaseDecision.ERROR, rationale="Агент не вернул отчёт."

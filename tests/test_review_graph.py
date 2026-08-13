@@ -425,3 +425,37 @@ def test_run_review_stops_stream_on_budget(
     assert report.decision is ReleaseDecision.ERROR
     assert "бюджет" in report.rationale.lower()
     assert graph.yields == 1  # остановка после первого шага, без лишних LLM-вызовов
+
+
+def test_run_review_budget_error_from_callback(
+    router: ModelRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Исключение бюджета из колбэка (per-LLM-call) прерывает прогон с отчётом Error."""
+
+    class _FakeResponse:
+        response_metadata: dict[str, Any] = {"model": "openai/gpt-4o"}
+        llm_output: dict[str, Any] = {
+            "token_usage": {"prompt_tokens": 100, "completion_tokens": 100}
+        }
+
+    from qa_agent.evaluation.metrics import CostTrackingCallback
+    from qa_agent.graph.review_graph import run_review
+
+    monkeypatch.setattr("qa_agent.graph.review_graph._validate_inputs", lambda f: None)
+    monkeypatch.setattr("qa_agent.graph.review_graph._db_dsn", lambda: None)
+
+    class _FakeGraph:
+        def stream(self, inputs: Any, config: Any, subgraphs: bool = False) -> Any:
+            cb = config["callbacks"][0]
+            assert isinstance(cb, CostTrackingCallback)
+            cb.on_llm_end(_FakeResponse())  # имитирует завершение LLM-вызова
+            yield {"values": {"messages": []}}
+
+    monkeypatch.setattr(
+        "qa_agent.graph.review_graph.create_review_graph", lambda *a, **k: _FakeGraph()
+    )
+
+    tracker = CostTracker(token_budget=1)
+    report = run_review("feature-x", cost_tracker=tracker)
+    assert report.decision is ReleaseDecision.ERROR
+    assert "бюджет" in report.rationale.lower()
