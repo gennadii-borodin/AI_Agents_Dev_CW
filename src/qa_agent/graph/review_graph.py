@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from deepagents import (
+    FilesystemPermission,
     GeneralPurposeSubagentProfile,
     HarnessProfile,
     create_deep_agent,
@@ -150,12 +151,26 @@ def create_review_graph(
     """
     router = get_router()
     supervisor_model = model or router.chat_model(TaskTier.SENIOR)
-    # Узкий корень файловой системы: только входные QA-данные (plan/).
-    # Исходный код проекта (/src) намеренно исключён, чтобы субагенты не
-    # «исследовали» его через ls/read_file/grep/glob (причина роста токенов
-    # ~1M в трейсе). Навыки (skills) загружаются через собственный бэкенд
-    # SkillsMiddleware и продолжают работать.
-    backend = FilesystemBackend(root_dir=PROJECT_ROOT / "plan")
+    # Корень бэкенда — PROJECT_ROOT (а не plan/), чтобы навыки
+    # (src/qa_agent/skills) и память (src/qa_agent/AGENTS.md) резолвились и для
+    # супервизора, и для субагентов (SkillsMiddleware/MemoryMiddleware грузят их
+    # через тот же backend: суженный корень plan/ ломал загрузку →
+    # «Cannot load skills ... path_not_found»). Доступ агента к исходному коду
+    # перекрыт правилами ниже: главная причина роста токенов ~1M в трейсе —
+    # чтение models/*.py, db/*.py через ls/read_file/grep субагентами.
+    backend = FilesystemBackend(root_dir=PROJECT_ROOT)
+    # P1: запретить агенту и субагентам читать/писать исходный код проекта (/src),
+    # зависимости (.venv) и тесты (tests) — это предотвращает «исследование»
+    # исходников (причина роста токенов). Правила не затрагивают загрузку навыков
+    # и памяти (они читаются middleware напрямую через backend, минуя проверки
+    # FilesystemMiddleware).
+    fs_permissions = [
+        FilesystemPermission(
+            operations=["read", "write"],
+            paths=["/src/**", "/.venv/**", "/tests/**"],
+            mode="deny",
+        ),
+    ]
     # P3: саммаризация истории при росте контекста, чтобы prompt-токены
     # не росли монотонно на каждом шаге (главная причина TokenBudgetExceeded).
     settings = get_settings()
@@ -173,6 +188,7 @@ def create_review_graph(
         skills=["src/qa_agent/skills"],
         memory=["src/qa_agent/AGENTS.md"],
         backend=backend,
+        permissions=fs_permissions,
         interrupt_on={"request_human_approval": True},
         middleware=[summarizer],
         checkpointer=checkpointer,
