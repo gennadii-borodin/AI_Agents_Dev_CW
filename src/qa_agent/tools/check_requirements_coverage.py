@@ -16,6 +16,10 @@ from qa_agent.tools.errors import ToolError
 
 _POSITIVE_TYPES = {"Functional", "UI", "E2E", "API", "Integration", "Smoke", "Regression"}
 
+# P2: ограничение детального списка по требованиям в ответе агента, чтобы
+# он не вздувал контекст при большом числе требований (сначала пробелы).
+_MAX_PER_REQUIREMENT = 50
+
 
 def _is_indirect(types: set[str], has_negative: bool, has_boundary: bool) -> bool:
     """Косвенное покрытие: нет ни negative, ни boundary, ни позитивных типов."""
@@ -116,13 +120,17 @@ def compute_coverage(
     covered_requirements = sum(1 for rc in per_req if rc.covered_directly)
     weighted_pct = (covered_weight / total_weight * 100) if total_weight else 100.0
     critical_pct = (critical_covered / critical_total * 100) if critical_total else 100.0
+    # Пробелы — в начало, затем ограничение длины списка.
+    per_req_sorted = sorted(per_req, key=lambda rc: not rc.covered_directly)
+    if len(per_req_sorted) > _MAX_PER_REQUIREMENT:
+        per_req_sorted = per_req_sorted[:_MAX_PER_REQUIREMENT]
     return CoverageResult(
         total_requirements=len(requirements),
         covered_requirements=covered_requirements,
         weighted_coverage_pct=round(weighted_pct, 2),
         critical_coverage_pct=round(critical_pct, 2),
         gaps=gaps,
-        per_requirement=per_req,
+        per_requirement=per_req_sorted,
     )
 
 

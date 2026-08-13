@@ -13,6 +13,10 @@ from qa_agent.tools.errors import ToolError
 _TOKEN_RE = re.compile(r"[a-zа-я0-9]+", re.IGNORECASE)
 _JACCARD_THRESHOLD = 0.5
 _TITLE_SIMILARITY = 0.85
+# Ограничение числа возвращаемых кандидатов (P2): для 120 ТК попарно — тысячи
+# пар; агенту достаточно топ-N по similarity, иначе результат «too large»
+# сохраняется в файл и дочитывается, вздувая контекст.
+_MAX_DUPLICATE_CANDIDATES = 25
 
 
 def normalize_title(title: str) -> str:
@@ -80,6 +84,8 @@ def find_duplicate_candidates(
                 )
 
     candidates.sort(key=lambda c: c.similarity, reverse=True)
+    if len(candidates) > _MAX_DUPLICATE_CANDIDATES:
+        candidates = candidates[:_MAX_DUPLICATE_CANDIDATES]
     return candidates
 
 

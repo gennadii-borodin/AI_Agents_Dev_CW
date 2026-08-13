@@ -22,6 +22,7 @@ from deepagents import (
     register_harness_profile,
 )
 from deepagents.backends import FilesystemBackend
+from deepagents.middleware import SummarizationMiddleware
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.tools import StructuredTool, tool
@@ -149,7 +150,20 @@ def create_review_graph(
     """
     router = get_router()
     supervisor_model = model or router.chat_model(TaskTier.SENIOR)
-    backend = FilesystemBackend(root_dir=PROJECT_ROOT)
+    # Узкий корень файловой системы: только входные QA-данные (plan/).
+    # Исходный код проекта (/src) намеренно исключён, чтобы субагенты не
+    # «исследовали» его через ls/read_file/grep/glob (причина роста токенов
+    # ~1M в трейсе). Навыки (skills) загружаются через собственный бэкенд
+    # SkillsMiddleware и продолжают работать.
+    backend = FilesystemBackend(root_dir=PROJECT_ROOT / "plan")
+    # P3: саммаризация истории при росте контекста, чтобы prompt-токены
+    # не росли монотонно на каждом шаге (главная причина TokenBudgetExceeded).
+    summarizer = SummarizationMiddleware(
+        model=router.chat_model(TaskTier.JUNIOR),
+        backend=backend,
+        trigger=("tokens", 100_000),
+        keep=("messages", 20),
+    )
     return create_deep_agent(
         model=supervisor_model,
         tools=[*AGENT_TOOLS, request_human_approval, submit_release_report],
@@ -159,6 +173,7 @@ def create_review_graph(
         memory=["src/qa_agent/AGENTS.md"],
         backend=backend,
         interrupt_on={"request_human_approval": True},
+        middleware=[summarizer],
         checkpointer=checkpointer,
         name="qa_review_agent",
     )

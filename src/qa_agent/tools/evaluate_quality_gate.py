@@ -85,10 +85,13 @@ def evaluate_quality_gate(test_cases: list[TestCase] | None = None) -> QualityGa
             raise ToolError("gate.db_error", message) from exc
 
     checks = [evaluate_test_case(tc) for tc in test_cases]
-    passed = sum(1 for c in checks if not c.issues)
+    # P2: агенту возвращаем только проваленные проверки — полный список (до 120
+    # ТК) вздувал контекст и триггерил «Tool result too large» → дозагрузку файла.
+    failed_checks = [c for c in checks if c.issues]
+    passed = len(checks) - len(failed_checks)
     return QualityGateResult(
         evaluated=len(checks),
         passed=passed,
-        failed=len(checks) - passed,
-        checks=checks,
+        failed=len(failed_checks),
+        checks=failed_checks,
     )
